@@ -120,13 +120,30 @@ class ModelRetrainingPipeline:
         logger.info(f"🤖 STEP 4: TRAINING XGBOOST MODEL")
         logger.info(f"{'='*70}")
         
-        metrics = self.trainer.train_and_evaluate(X, y)
+        # Convert -1/+1 labels to 0/1
+        import numpy as np
+        y_binary = np.where(y == 1, 1, 0)
+        
+        # Split data (80/20 chronological)
+        split_idx = int(len(X) * 0.8)
+        X_train = X.iloc[:split_idx]
+        X_test = X.iloc[split_idx:]
+        y_train = y_binary[:split_idx]
+        y_test = y_binary[split_idx:]
+        
+        logger.info(f"✓ Train: {len(X_train)} samples | Test: {len(X_test)} samples")
+        
+        # Train model
+        self.trainer.train_model(X_train, y_train)
+        
+        # Evaluate
+        metrics = self.trainer.evaluate_model(X_test, y_test)
         
         logger.info(f"\n✓ Model trained successfully")
         logger.info(f"✓ Test accuracy: {metrics['accuracy']:.2%}")
         logger.info(f"✓ Precision: {metrics['precision']:.2%}")
         logger.info(f"✓ Recall: {metrics['recall']:.2%}")
-        logger.info(f"✓ F1-Score: {metrics['f1']:.4f}")
+        logger.info(f"✓ F1-Score: {metrics['f1_score']:.4f}")
         
         return metrics
     
@@ -149,7 +166,7 @@ class ModelRetrainingPipeline:
                 old_metrics = json.load(f)
         
         # Compare key metrics
-        metrics_to_compare = ['accuracy', 'precision', 'recall', 'f1']
+        metrics_to_compare = ['accuracy', 'precision', 'recall', 'f1_score']
         
         logger.info(f"\n{'Metric':<15} {'Old':<12} {'New':<12} {'Change':<10}")
         logger.info("-" * 50)
@@ -203,6 +220,10 @@ class ModelRetrainingPipeline:
             
             # Step 2: Fetch fresh data
             df = self.fetch_fresh_data(days=90)
+            
+            # Step 2.5: Create labels
+            df = self.extractor.create_labels(df)
+            df['label'] = df['target']  # Rename for consistency
             
             # Step 3: Engineer features
             features_df = self.engineer_features(df)
@@ -276,7 +297,7 @@ Reverting to previous model...
    Accuracy:       {metrics['accuracy']:.2%}
    Precision:      {metrics['precision']:.2%}
    Recall:         {metrics['recall']:.2%}
-   F1-Score:       {metrics['f1']:.4f}
+   F1-Score:       {metrics['f1_score']:.4f}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 

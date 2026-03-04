@@ -433,6 +433,29 @@ def levels(
     return result_py
 
 
+@app.get("/api/history")
+def signal_history(symbol: str = Query("NIFTY")):
+    """Return today's level signals for the given symbol (1 day only)."""
+    import sqlite3
+    try:
+        conn = sqlite3.connect("data/trading_metrics.db")
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT id, symbol, direction, entry_price, target_price, sl_price,
+                   confidence, quality_score, timestamp, outcome, outcome_price, pnl_points
+            FROM level_signals
+            WHERE UPPER(COALESCE(symbol, 'NIFTY')) = ?
+              AND date(timestamp) >= date('now', '-1 day')
+            ORDER BY id DESC
+        """, (symbol.upper(),))
+        rows = [dict(r) for r in cursor.fetchall()]
+        conn.close()
+        return {"symbol": symbol.upper(), "signals": rows}
+    except Exception as e:
+        return {"symbol": symbol.upper(), "signals": [], "error": str(e)}
+
+
 @app.websocket("/ws/stream")
 async def ws_stream(websocket: WebSocket):
     symbol = websocket.query_params.get("symbol", "NIFTY").upper()
@@ -441,4 +464,8 @@ async def ws_stream(websocket: WebSocket):
         while True:
             await websocket.receive_text()
     except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        logger.warning(f"WS error for {symbol}: {e}")
+    finally:
         stream_hub.unregister(symbol, websocket)

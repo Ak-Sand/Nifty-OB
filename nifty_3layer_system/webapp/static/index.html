@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NIFTY/SENSEX Levels Dashboard</title>
-  <link rel="stylesheet" href="/static/styles.css?v=7" />
+  <link rel="stylesheet" href="/static/styles.css?v=21" />
   <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -61,82 +61,108 @@
       </section>
 
       <aside class="sidebar">
-        <section class="levels-card">
-          <h2>Trading Levels</h2>
-          <div class="levels-grid">
-            <div class="level-item">
-              <span class="label">Direction</span>
-              <span id="direction" class="value">--</span>
-            </div>
-            <div class="level-item">
-              <span class="label">Confidence</span>
-              <span id="confidence" class="value">--</span>
-            </div>
-            <div class="level-item">
-              <span class="label">Quality</span>
-              <span id="quality" class="value">--</span>
-            </div>
-            <div class="level-item">
-              <span class="label">Entry</span>
-              <span id="entry" class="value">--</span>
-            </div>
-            <div class="level-item">
-              <span class="label">Target</span>
-              <span id="target" class="value">--</span>
-            </div>
-            <div class="level-item">
-              <span class="label">Stop Loss</span>
-              <span id="stoploss" class="value">--</span>
-            </div>
-            <div class="level-item">
-              <span class="label">Risk:Reward</span>
-              <span id="rr" class="value">--</span>
-            </div>
-          </div>
-          <div class="meta">
-            <div><strong>Zone:</strong> <span id="zone">--</span></div>
-            <div><strong>Note:</strong> <span id="note">--</span></div>
-          </div>
-        </section>
+        <!-- Sidebar Tabs -->
+        <div class="sidebar-tabs">
+          <button class="sidebar-tab active" data-tab="levels">Levels</button>
+          <button class="sidebar-tab" data-tab="history">History</button>
+          <button class="sidebar-tab" data-tab="stats">Stats</button>
+        </div>
 
-        <!-- Performance Stats Panel -->
-        <section class="stats-card">
-          <h2>📊 Performance Stats</h2>
-          <div class="stats-grid">
-            <div class="stat-item win">
-              <span class="stat-value" id="winRate">--%</span>
-              <span class="stat-label">Win Rate</span>
+        <!-- Tab: Levels (default) -->
+        <div class="tab-content active" id="tab-levels">
+          <section class="levels-card">
+            <h2>Trading Levels</h2>
+            <div class="levels-grid">
+              <div class="level-item">
+                <span class="label">Direction</span>
+                <span id="direction" class="value">--</span>
+              </div>
+              <div class="level-item">
+                <span class="label">Confidence</span>
+                <span id="confidence" class="value">--</span>
+              </div>
+              <div class="level-item">
+                <span class="label">Quality</span>
+                <span id="quality" class="value">--</span>
+              </div>
+              <div class="level-item">
+                <span class="label">Entry</span>
+                <span id="entry" class="value">--</span>
+              </div>
+              <div class="level-item">
+                <span class="label">Target</span>
+                <span id="target" class="value">--</span>
+              </div>
+              <div class="level-item">
+                <span class="label">Stop Loss</span>
+                <span id="stoploss" class="value">--</span>
+              </div>
+              <div class="level-item">
+                <span class="label">Risk:Reward</span>
+                <span id="rr" class="value">--</span>
+              </div>
             </div>
-            <div class="stat-item">
-              <span class="stat-value" id="totalTrades">0</span>
-              <span class="stat-label">Total Signals</span>
+            <div class="meta">
+              <div><strong>Zone:</strong> <span id="zone">--</span></div>
+              <div><strong>Note:</strong> <span id="note">--</span></div>
             </div>
-            <div class="stat-item success">
-              <span class="stat-value" id="winCount">0</span>
-              <span class="stat-label">Targets Hit</span>
+          </section>
+        </div>
+
+        <!-- Tab: History -->
+        <div class="tab-content" id="tab-history">
+          <section class="history-card">
+            <div class="history-header">
+              <h2>Signal History</h2>
+              <span class="history-badge" id="historyCount">0 signals</span>
             </div>
-            <div class="stat-item danger">
-              <span class="stat-value" id="lossCount">0</span>
-              <span class="stat-label">SL Hit</span>
+            <p class="history-subtitle">Today's generated levels &mdash; click to overlay on chart</p>
+            <div id="historyList" class="history-list">
+              <div class="history-empty">No signals generated today</div>
             </div>
-            <div class="stat-item">
-              <span class="stat-value" id="totalPnl">0</span>
-              <span class="stat-label">Total P&L (pts)</span>
+          </section>
+        </div>
+
+        <!-- Tab: Stats -->
+        <div class="tab-content" id="tab-stats">
+          <section class="stats-card">
+            <h2>📊 Performance Stats</h2>
+            <div class="stats-grid">
+              <div class="stat-item win">
+                <span class="stat-value" id="winRate">--%</span>
+                <span class="stat-label">Win Rate</span>
+              </div>
+              <div class="stat-item">
+                <span class="stat-value" id="totalTrades">0</span>
+                <span class="stat-label">Total Signals</span>
+              </div>
+              <div class="stat-item success">
+                <span class="stat-value" id="winCount">0</span>
+                <span class="stat-label">Targets Hit</span>
+              </div>
+              <div class="stat-item danger">
+                <span class="stat-value" id="lossCount">0</span>
+                <span class="stat-label">SL Hit</span>
+              </div>
+              <div class="stat-item">
+                <span class="stat-value" id="totalPnl">0</span>
+                <span class="stat-label">Total P&L (pts)</span>
+              </div>
+              <div class="stat-item">
+                <span class="stat-value" id="avgDuration">--</span>
+                <span class="stat-label">Avg Duration</span>
+              </div>
             </div>
-            <div class="stat-item">
-              <span class="stat-value" id="avgDuration">--</span>
-              <span class="stat-label">Avg Duration</span>
+            <div class="stats-footer">
+              <span id="statsNote">Loading stats...</span>
+              <button id="refreshStats" class="small-btn">Refresh</button>
             </div>
-          </div>
-          <div class="stats-footer">
-            <span id="statsNote">Loading stats...</span>
-            <button id="refreshStats" class="small-btn">Refresh</button>
-          </div>
-        </section>
+          </section>
+        </div>
       </aside>
     </main>
   </div>
 
-  <script src="/static/app.js?v=18"></script>
+  <script src="/static/app.js?v=21"></script>
 </body>
 </html>
