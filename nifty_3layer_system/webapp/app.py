@@ -435,9 +435,14 @@ def levels(
 
 @app.get("/api/history")
 def signal_history(symbol: str = Query("NIFTY")):
-    """Return today's level signals for the given symbol (1 day only)."""
+    """Return today's level signals for the given symbol (today only, IST)."""
     import sqlite3
     try:
+        # Compute today's date in IST for accurate filtering
+        from datetime import timezone, timedelta
+        ist = timezone(timedelta(hours=5, minutes=30))
+        today_ist = datetime.now(ist).strftime('%Y-%m-%d')
+
         conn = sqlite3.connect("data/trading_metrics.db")
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
@@ -446,9 +451,9 @@ def signal_history(symbol: str = Query("NIFTY")):
                    confidence, quality_score, timestamp, outcome, outcome_price, pnl_points
             FROM level_signals
             WHERE UPPER(COALESCE(symbol, 'NIFTY')) = ?
-              AND date(timestamp) >= date('now', '-1 day')
+              AND date(timestamp) = ?
             ORDER BY id DESC
-        """, (symbol.upper(),))
+        """, (symbol.upper(), today_ist))
         rows = [dict(r) for r in cursor.fetchall()]
         conn.close()
         return {"symbol": symbol.upper(), "signals": rows}

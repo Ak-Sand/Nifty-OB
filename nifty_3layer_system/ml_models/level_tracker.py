@@ -31,9 +31,11 @@ class LevelTracker:
         CREATE TABLE IF NOT EXISTS level_signals (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             timestamp TEXT NOT NULL,
+            symbol TEXT DEFAULT 'NIFTY',
             direction TEXT NOT NULL,
             action TEXT NOT NULL,
             confidence REAL NOT NULL,
+            quality_score REAL,
             
             -- Price levels
             current_price REAL NOT NULL,
@@ -64,6 +66,13 @@ class LevelTracker:
             UNIQUE(timestamp, direction)
         )
         """)
+
+        # Migrate existing databases: add columns if missing
+        existing_cols = {r[1] for r in cursor.execute("PRAGMA table_info(level_signals)").fetchall()}
+        if "symbol" not in existing_cols:
+            cursor.execute("ALTER TABLE level_signals ADD COLUMN symbol TEXT DEFAULT 'NIFTY'")
+        if "quality_score" not in existing_cols:
+            cursor.execute("ALTER TABLE level_signals ADD COLUMN quality_score REAL")
         
         conn.commit()
         conn.close()
@@ -96,17 +105,18 @@ class LevelTracker:
             
             cursor.execute("""
             INSERT OR IGNORE INTO level_signals (
-                timestamp, symbol, direction, action, confidence,
+                timestamp, symbol, direction, action, confidence, quality_score,
                 current_price, entry_price, target_price, sl_price,
                 atr, risk_points, reward_points, rr_ratio,
                 market_hour
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 timestamp,
                 str(levels.get('symbol', 'NIFTY')),
                 str(levels.get('direction', '')),
                 str(levels.get('action', '')),
                 to_float(levels.get('confidence')),
+                to_float(levels.get('quality_score')),
                 to_float(levels.get('current_price')),
                 to_float(levels.get('entry')),
                 to_float(levels.get('exit_target')),
