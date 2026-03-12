@@ -278,6 +278,54 @@ class DhanWebSocket:
         except Exception as e:
             logger.error(f"Failed to subscribe: {e}")
     
+    async def subscribe_batch_ticker(self, instruments: list):
+        """
+        Subscribe to ticker (LTP) for multiple instruments at once.
+
+        Args:
+            instruments: List of dicts with keys 'exchange_segment' (str like "NSE_FNO")
+                         and 'security_id' (str).
+        """
+        if not self.is_connected or not instruments:
+            return
+        request = {
+            "RequestCode": 15,
+            "InstrumentCount": len(instruments),
+            "InstrumentList": [
+                {"ExchangeSegment": inst["exchange_segment"], "SecurityId": str(inst["security_id"])}
+                for inst in instruments
+            ],
+        }
+        try:
+            await self.websocket.send(json.dumps(request))
+            for inst in instruments:
+                key = f"{inst['exchange_segment']}:{inst['security_id']}"
+                self.subscriptions[key] = "ticker"
+            logger.info(f"Batch subscribed to {len(instruments)} option instruments")
+        except Exception as e:
+            logger.error(f"Batch subscribe failed: {e}")
+
+    async def unsubscribe_batch_ticker(self, instruments: list):
+        """Unsubscribe from ticker for multiple instruments at once."""
+        if not self.is_connected or not instruments:
+            return
+        request = {
+            "RequestCode": 16,
+            "InstrumentCount": len(instruments),
+            "InstrumentList": [
+                {"ExchangeSegment": inst["exchange_segment"], "SecurityId": str(inst["security_id"])}
+                for inst in instruments
+            ],
+        }
+        try:
+            await self.websocket.send(json.dumps(request))
+            for inst in instruments:
+                key = f"{inst['exchange_segment']}:{inst['security_id']}"
+                self.subscriptions.pop(key, None)
+            logger.info(f"Batch unsubscribed from {len(instruments)} instruments")
+        except Exception as e:
+            logger.error(f"Batch unsubscribe failed: {e}")
+
     async def unsubscribe(
         self,
         security_id: str,

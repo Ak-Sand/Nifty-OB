@@ -1,16 +1,18 @@
 import sys
 from pathlib import Path
-from typing import Dict, Set, Any
+from typing import Dict, Optional, Set, Any
 from datetime import datetime, timedelta
 import asyncio
 import json
 import numpy as np
 import pandas as pd
+from loguru import logger
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 # Allow importing project modules
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -51,6 +53,39 @@ level_tracker = LevelTracker(db_path="data/trading_metrics.db")
 LEVEL_CACHE: Dict[str, Dict[str, Any]] = {}
 ACTIVE_SIGNALS: Dict[str, Dict[str, Any]] = {}  # Track active signals for outcome checking
 HOLD_WINDOW_SECONDS = 15 * 60  # 15-minute cadence from server start
+
+# ── Real-time option tick state ──
+_dhan_ws: Optional[DhanWebSocket] = None          # global reference to Dhan WS
+_event_loop = None                                 # asyncio event loop reference
+OPTION_LTP_CACHE: Dict[str, float] = {}            # security_id → live LTP
+_oc_sec_id_meta: Dict[str, dict] = {}              # security_id → {strike, type, symbol}
+_oc_ws_clients: Set[WebSocket] = set()             # option-stream WS clients
+_oc_subscribed_ids: set = set()                    # currently subscribed option security IDs
+_oc_pending_subscribe: Optional[dict] = None       # pending subscription request
+
+# ── Lot size lookup from Dhan security master ──
+_LOT_SIZE_MAP: Dict[str, int] = {}  # security_id (str) → lot_size
+
+def _load_lot_sizes():
+    """Download Dhan compact security master and build security_id → lot_size map."""
+    global _LOT_SIZE_MAP
+    import requests
+    try:
+        url = "https://images.dhan.co/api-data/api-scrip-master.csv"
+        logger.info("Downloading Dhan security master for lot sizes...")
+        resp = requests.get(url, timeout=30)
+        resp.raise_for_status()
+        from io import StringIO
+        df = pd.read_csv(StringIO(resp.text), usecols=["SEM_SMST_SECURITY_ID", "SEM_LOT_UNITS"],
+                         dtype={"SEM_SMST_SECURITY_ID": str, "SEM_LOT_UNITS": float},
+                         low_memory=False)
+        df = df.dropna(subset=["SEM_LOT_UNITS"])
+        _LOT_SIZE_MAP = dict(zip(df["SEM_SMST_SECURITY_ID"], df["SEM_LOT_UNITS"].astype(int)))
+        logger.info(f"✓ Loaded lot sizes for {len(_LOT_SIZE_MAP)} instruments")
+    except Exception as e:
+        logger.error(f"Failed to load lot sizes: {e}")
+
+_load_lot_sizes()
 
 
 def load_pending_signals_from_db():
@@ -134,11 +169,28 @@ SECURITY_ID_TO_SYMBOL = _instrument_lookup()
 
 
 async def _start_dhan_stream():
+    """Connect to Dhan WebSocket with auto-reconnect on disconnect/error."""
+    global _dhan_ws
     config = DhanConfig.from_env()
-    ws = DhanWebSocket(access_token=config.access_token, client_id=config.client_id)
 
     def on_tick(tick: TickData):
-        symbol = SECURITY_ID_TO_SYMBOL.get(str(tick.security_id))
+        sec_id = str(tick.security_id)
+
+        # ── Option contract ticks ──
+        if sec_id in _oc_sec_id_meta:
+            OPTION_LTP_CACHE[sec_id] = tick.ltp
+            meta = _oc_sec_id_meta[sec_id]
+            payload = {
+                "type": "option_tick",
+                "security_id": sec_id,
+                "ltp": tick.ltp,
+                "strike": meta["strike"],
+                "option_type": meta["type"],
+            }
+            asyncio.create_task(_broadcast_option_tick(payload))
+
+        # ── Index ticks (existing) ──
+        symbol = SECURITY_ID_TO_SYMBOL.get(sec_id)
         if not symbol:
             return
         payload = {
@@ -148,88 +200,201 @@ async def _start_dhan_stream():
         }
         asyncio.create_task(stream_hub.broadcast(symbol, payload))
         
-        # Check if active signal hit target or SL
-        active = ACTIVE_SIGNALS.get(symbol)
-        if active:
-            ltp = tick.ltp
-            direction = active.get("direction")
-            target = active.get("target")
-            stoploss = active.get("stoploss")
-            entry = active.get("entry")
-            signal_id = active.get("id")
-            
-            # Debug logging
-            print(f"[TICK] {symbol} LTP:{ltp:.2f} | Active: {direction} Entry:{entry:.2f} Tgt:{target:.2f} SL:{stoploss:.2f}")
-            
-            outcome = None
-            pnl = 0
-            if direction == "BUY":
-                if ltp >= target:
-                    outcome = "TARGET"
-                    pnl = target - entry
-                elif ltp <= stoploss:
-                    outcome = "SL"
-                    pnl = stoploss - entry
-            elif direction == "SELL":
-                if ltp <= target:
-                    outcome = "TARGET"
-                    pnl = entry - target
-                elif ltp >= stoploss:
-                    outcome = "SL"
-                    pnl = entry - stoploss
-            
-            if outcome:
-                # Update database with outcome using actual signal ID
-                try:
-                    import sqlite3
-                    conn = sqlite3.connect("data/trading_metrics.db")
-                    cursor = conn.cursor()
-                    cursor.execute("""
-                        UPDATE level_signals 
-                        SET outcome = ?, outcome_price = ?, outcome_time = ?, pnl_points = ?
-                        WHERE id = ?
-                    """, (outcome, ltp, datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S'), pnl, signal_id))
-                    rows_affected = cursor.rowcount
-                    conn.commit()
-                    conn.close()
-                    print(f"✓ DB Updated ID:{signal_id} | {direction} @ {entry} -> {outcome} @ {ltp} | P&L: {pnl:.2f} | Rows: {rows_affected}")
-                except Exception as e:
-                    print(f"DB update error: {e}")
-                
-                # Broadcast outcome to connected clients
-                outcome_payload = {
-                    "type": "outcome",
-                    "symbol": symbol,
-                    "outcome": outcome,
-                    "price": ltp,
-                    "direction": direction,
-                    "entry": entry,
-                    "target": target,
-                    "stoploss": stoploss,
-                    "pnl": pnl,
-                }
-                asyncio.create_task(stream_hub.broadcast(symbol, outcome_payload))
-                # Clear active signal
-                del ACTIVE_SIGNALS[symbol]
-                print(f"✓ {symbol} {direction} signal hit {outcome} @ {ltp}")
+        # SL/Target auto-tracking disabled — exits are manual via Options tab
 
-    ws.on_tick(on_tick)
-    await ws.connect()
+    # Persistent reconnect loop
+    while True:
+        try:
+            ws = DhanWebSocket(access_token=config.access_token, client_id=config.client_id)
+            _dhan_ws = ws  # Store globally for option subscriptions
+            ws.on_tick(on_tick)
+            await ws.connect()
 
-    for key in ["NIFTY", "SENSEX"]:
-        inst = InstrumentManager.get_instrument(key)
-        if not inst:
-            continue
-        await ws.subscribe_ticker(
-            security_id=inst.security_id,
-            exchange_segment=ExchangeSegment.IDX_I,
-            instrument_type=InstrumentType.INDEX,
+            for key in ["NIFTY", "SENSEX"]:
+                inst = InstrumentManager.get_instrument(key)
+                if not inst:
+                    continue
+                await ws.subscribe_ticker(
+                    security_id=inst.security_id,
+                    exchange_segment=ExchangeSegment.IDX_I,
+                    instrument_type=InstrumentType.INDEX,
+                )
+
+            logger.info("✓ Dhan WebSocket feed connected and subscribed")
+
+            # Keep alive — wait until connection drops
+            while ws.is_connected:
+                await asyncio.sleep(5)
+
+            logger.warning("Dhan WebSocket disconnected, will reconnect in 10s...")
+        except Exception as e:
+            logger.error(f"Dhan WebSocket error: {e}")
+
+        await asyncio.sleep(10)
+        logger.info("Reconnecting to Dhan WebSocket...")
+        # Reload token in case it was updated in .env
+        try:
+            config = DhanConfig.from_env()
+        except Exception:
+            pass
+
+
+# ══════════════════════════════════════════════════════════════════
+# REAL-TIME OPTION TICK STREAMING
+# ══════════════════════════════════════════════════════════════════
+
+async def _subscribe_option_strikes(symbol: str, ws_strikes: list, all_strikes: list = None):
+    """Subscribe to option contract ticks via Dhan WebSocket.
+    Subscribes near-ATM strikes + keeps open position strikes always subscribed."""
+    global _oc_subscribed_ids, _oc_sec_id_meta
+    import sqlite3 as _sqlite3
+
+    if not _dhan_ws or not _dhan_ws.is_connected:
+        logger.warning("Dhan WS not connected, cannot subscribe to options")
+        return
+
+    exc_seg_str = "NSE_FNO" if symbol in ("NIFTY", "BANKNIFTY") else "BSE_FNO"
+
+    # Get open position security IDs — must stay subscribed
+    position_sec_ids = set()
+    try:
+        conn = _sqlite3.connect("data/trading_metrics.db")
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT security_id FROM option_positions WHERE UPPER(symbol) = ? AND status = 'OPEN' AND security_id > 0",
+            (symbol.upper(),)
         )
+        for row in cursor.fetchall():
+            position_sec_ids.add(str(row[0]))
+        conn.close()
+    except Exception:
+        pass
+
+    # Unsubscribe old contracts EXCEPT position ones
+    old_to_unsub = _oc_subscribed_ids - position_sec_ids
+    if old_to_unsub:
+        old_instruments = [{"exchange_segment": exc_seg_str, "security_id": sid} for sid in old_to_unsub]
+        try:
+            await _dhan_ws.unsubscribe_batch_ticker(old_instruments)
+        except Exception as e:
+            logger.error(f"Failed to unsubscribe old options: {e}")
+
+    # Preserve metadata for position contracts
+    kept_meta = {k: v for k, v in _oc_sec_id_meta.items() if k in position_sec_ids}
+    _oc_subscribed_ids.clear()
+    _oc_sec_id_meta.clear()
+    _oc_sec_id_meta.update(kept_meta)
+    _oc_subscribed_ids.update(position_sec_ids)
+    OPTION_LTP_CACHE.clear()
+
+    # Build new instrument list from WS-range strikes
+    new_instruments = []
+    for s in ws_strikes:
+        for otype, key in [("CE", "ce_security_id"), ("PE", "pe_security_id")]:
+            sec_id = str(s.get(key, 0))
+            if sec_id and sec_id != "0" and sec_id not in _oc_subscribed_ids:
+                _oc_sec_id_meta[sec_id] = {"strike": s["strike"], "type": otype, "symbol": symbol}
+                _oc_subscribed_ids.add(sec_id)
+                new_instruments.append({"exchange_segment": exc_seg_str, "security_id": sec_id})
+
+    # Ensure position strikes have metadata from full chain
+    if all_strikes and position_sec_ids:
+        for s in all_strikes:
+            for otype, key in [("CE", "ce_security_id"), ("PE", "pe_security_id")]:
+                sec_id = str(s.get(key, 0))
+                if sec_id in position_sec_ids and sec_id not in kept_meta:
+                    _oc_sec_id_meta[sec_id] = {"strike": s["strike"], "type": otype, "symbol": symbol}
+
+    if new_instruments:
+        try:
+            await _dhan_ws.subscribe_batch_ticker(new_instruments)
+            logger.info(f"✓ Subscribed to {len(new_instruments)} option contracts + {len(position_sec_ids)} positions for {symbol}")
+        except Exception as e:
+            logger.error(f"Failed to subscribe to options: {e}")
+
+
+async def _option_subscription_worker():
+    """Background worker: picks up pending option subscription requests."""
+    global _oc_pending_subscribe
+    while True:
+        if _oc_pending_subscribe and _dhan_ws and _dhan_ws.is_connected:
+            data = _oc_pending_subscribe
+            _oc_pending_subscribe = None
+            await _subscribe_option_strikes(
+                data["symbol"],
+                data.get("ws_strikes", data.get("strikes", [])),
+                data.get("all_strikes")
+            )
+        await asyncio.sleep(0.5)
+
+
+async def _broadcast_option_tick(payload: dict):
+    """Broadcast option tick to all connected option-stream clients."""
+    if not _oc_ws_clients:
+        return
+    msg = json.dumps(payload)
+    dead = []
+    for ws in _oc_ws_clients:
+        try:
+            await ws.send_text(msg)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        _oc_ws_clients.discard(ws)
+
+
+@app.websocket("/ws/option-stream")
+async def ws_option_stream(websocket: WebSocket):
+    """WebSocket for real-time option LTP streaming to the frontend."""
+    await websocket.accept()
+    _oc_ws_clients.add(websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        _oc_ws_clients.discard(websocket)
+
+
+async def _position_ltp_sync_worker():
+    """Periodically sync OPTION_LTP_CACHE → DB for open positions (every 5s)."""
+    import sqlite3 as _sq
+    while True:
+        await asyncio.sleep(5)
+        if not OPTION_LTP_CACHE:
+            continue
+        try:
+            conn = _sq.connect("data/trading_metrics.db")
+            conn.row_factory = _sq.Row
+            cur = conn.cursor()
+            cur.execute("SELECT id, security_id, entry_ltp, lot_size FROM option_positions WHERE status = 'OPEN' AND security_id > 0")
+            rows = cur.fetchall()
+            if not rows:
+                conn.close()
+                continue
+            for r in rows:
+                cached_ltp = OPTION_LTP_CACHE.get(str(r["security_id"]))
+                if cached_ltp is not None:
+                    lot = r["lot_size"] if r["lot_size"] else 1
+                    pnl = (cached_ltp - r["entry_ltp"]) * lot
+                    cur.execute("UPDATE option_positions SET current_ltp = ?, pnl = ? WHERE id = ?",
+                                (cached_ltp, pnl, r["id"]))
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            logger.debug(f"Position LTP sync error: {e}")
 
 
 @app.on_event("startup")
 async def startup_event():
+    global _event_loop
+    _event_loop = asyncio.get_event_loop()
     asyncio.create_task(_start_dhan_stream())
+    asyncio.create_task(_option_subscription_worker())
+    asyncio.create_task(_position_ltp_sync_worker())
 
 
 @app.get("/")
@@ -243,35 +408,104 @@ def health():
 
 
 @app.get("/api/stats")
-def stats(days: int = Query(7, ge=1, le=90)):
-    """Get win rate and performance statistics from tracked signals"""
-    try:
-        stats = level_tracker.get_statistics(days=days)
-        sl_analysis = level_tracker.get_sl_analysis()
-        
-        # Add active signals info
-        stats["active_signals"] = len(ACTIVE_SIGNALS)
-        stats["active_symbols"] = list(ACTIVE_SIGNALS.keys())
-        
-        # Convert SL analysis to dict
-        if not sl_analysis.empty:
-            stats["sl_reasons"] = sl_analysis.to_dict(orient="records")
-        else:
-            stats["sl_reasons"] = []
-            
-        return stats
-    except Exception as e:
-        return {"error": str(e), "message": "No data available yet"}
+def stats():
+    """Trading P&L stats from actual option positions (today + overall)."""
+    import sqlite3
+    from datetime import timezone, timedelta as td
+    ist = timezone(td(hours=5, minutes=30))
+    today_ist = datetime.now(ist).strftime('%Y-%m-%d')
 
-
-@app.get("/api/stats/today")
-def stats_today():
-    """Get today's performance only"""
     try:
-        stats = level_tracker.get_statistics(days=1)
-        stats["active_signals"] = len(ACTIVE_SIGNALS)
-        return stats
+        conn = sqlite3.connect("data/trading_metrics.db")
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+
+        # ── Today's closed trades ──
+        cur.execute("""
+            SELECT COUNT(*) as total,
+                   SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) as wins,
+                   SUM(CASE WHEN pnl <= 0 THEN 1 ELSE 0 END) as losses,
+                   COALESCE(SUM(pnl), 0) as total_pnl,
+                   MAX(pnl) as best_trade,
+                   MIN(pnl) as worst_trade
+            FROM option_positions
+            WHERE status = 'CLOSED' AND date(exit_time) = ?
+        """, (today_ist,))
+        today = dict(cur.fetchone())
+
+        # Today's open positions
+        cur.execute("""
+            SELECT COUNT(*) as open_count,
+                   COALESCE(SUM((COALESCE(current_ltp, entry_ltp) - entry_ltp) * COALESCE(lot_size, 1)), 0) as open_pnl
+            FROM option_positions
+            WHERE status = 'OPEN' AND date(entry_time) = ?
+        """, (today_ist,))
+        today_open = dict(cur.fetchone())
+
+        # ── Overall (all time) ──
+        cur.execute("""
+            SELECT COUNT(*) as total,
+                   SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) as wins,
+                   SUM(CASE WHEN pnl <= 0 THEN 1 ELSE 0 END) as losses,
+                   COALESCE(SUM(pnl), 0) as total_pnl,
+                   MAX(pnl) as best_trade,
+                   MIN(pnl) as worst_trade
+            FROM option_positions
+            WHERE status = 'CLOSED'
+        """)
+        overall = dict(cur.fetchone())
+
+        # Overall open positions
+        cur.execute("""
+            SELECT COUNT(*) as open_count,
+                   COALESCE(SUM((COALESCE(current_ltp, entry_ltp) - entry_ltp) * COALESCE(lot_size, 1)), 0) as open_pnl
+            FROM option_positions
+            WHERE status = 'OPEN'
+        """)
+        overall_open = dict(cur.fetchone())
+
+        # Recent closed trades (last 10)
+        cur.execute("""
+            SELECT option_type, strike, entry_ltp, exit_ltp, pnl, lot_size,
+                   entry_time, exit_time, symbol
+            FROM option_positions
+            WHERE status = 'CLOSED'
+            ORDER BY id DESC LIMIT 10
+        """)
+        recent = [dict(r) for r in cur.fetchall()]
+
+        conn.close()
+
+        today_total_closed = today["total"] or 0
+        overall_total_closed = overall["total"] or 0
+
+        return {
+            "today": {
+                "closed_trades": today_total_closed,
+                "wins": today["wins"] or 0,
+                "losses": today["losses"] or 0,
+                "win_rate": round((today["wins"] or 0) / today_total_closed * 100, 1) if today_total_closed > 0 else 0,
+                "realized_pnl": round(today["total_pnl"] or 0, 2),
+                "open_trades": today_open["open_count"] or 0,
+                "unrealized_pnl": round(today_open["open_pnl"] or 0, 2),
+                "best_trade": round(today["best_trade"] or 0, 2),
+                "worst_trade": round(today["worst_trade"] or 0, 2),
+            },
+            "overall": {
+                "closed_trades": overall_total_closed,
+                "wins": overall["wins"] or 0,
+                "losses": overall["losses"] or 0,
+                "win_rate": round((overall["wins"] or 0) / overall_total_closed * 100, 1) if overall_total_closed > 0 else 0,
+                "realized_pnl": round(overall["total_pnl"] or 0, 2),
+                "open_trades": overall_open["open_count"] or 0,
+                "unrealized_pnl": round(overall_open["open_pnl"] or 0, 2),
+                "best_trade": round(overall["best_trade"] or 0, 2),
+                "worst_trade": round(overall["worst_trade"] or 0, 2),
+            },
+            "recent_trades": recent,
+        }
     except Exception as e:
+        logger.error(f"Stats error: {e}")
         return {"error": str(e)}
 
 
@@ -351,6 +585,19 @@ def candles(
     return {"symbol": symbol.upper(), "interval": interval, "last_price": last_price, "candles": data}
 
 
+@app.get("/api/cached-levels")
+def cached_levels(symbol: str = Query("NIFTY")):
+    """Return already-generated levels from cache without regenerating.
+    Used on browser refresh to restore the levels card + chart lines."""
+    cache_entry = LEVEL_CACHE.get(symbol.upper())
+    if cache_entry and cache_entry.get("data"):
+        data = cache_entry["data"].copy()
+        data["position_status"] = "CACHED"
+        data["hold_reason"] = "Restored from session"
+        return data
+    return {"symbol": symbol.upper(), "direction": None}
+
+
 @app.get("/api/levels")
 def levels(
     symbol: str = Query("NIFTY"),
@@ -413,20 +660,9 @@ def levels(
         "generated_at": now,
     }
 
-    # Log new signal to tracker for outcome analysis
+    # Log level to history (no auto SL/target tracking — exits are manual)
     try:
-        signal_id = level_tracker.log_signal(result_py)
-        if signal_id:
-            # Store active signal for real-time outcome checking
-            ACTIVE_SIGNALS[symbol.upper()] = {
-                "id": signal_id,  # Actual DB ID
-                "direction": result_py.get("direction"),
-                "entry": result_py.get("entry"),
-                "target": result_py.get("exit_target"),
-                "stoploss": result_py.get("stoploss"),
-                "logged_at": now,
-            }
-            print(f"✓ Active signal stored: {symbol.upper()} ID:{signal_id}")
+        level_tracker.log_signal(result_py)
     except Exception as e:
         print(f"Warning: Failed to log signal: {e}")
 
@@ -459,6 +695,406 @@ def signal_history(symbol: str = Query("NIFTY")):
         return {"symbol": symbol.upper(), "signals": rows}
     except Exception as e:
         return {"symbol": symbol.upper(), "signals": [], "error": str(e)}
+
+
+# ══════════════════════════════════════════════════════════════════
+# OPTION CHAIN APIs
+# ══════════════════════════════════════════════════════════════════
+
+# Map symbols to the underlyingScrip and seg Dhan expects for option chain
+_OC_UNDERLYING = {
+    "NIFTY": {"scrip": 13, "seg": "IDX_I", "strike_round": 50},
+    "SENSEX": {"scrip": 51, "seg": "IDX_I", "strike_round": 100},
+    "BANKNIFTY": {"scrip": 99926000, "seg": "NSE_FO", "strike_round": 100},
+}
+
+
+def _get_strike_data(oc_data: dict, strike: float) -> dict:
+    """Get strike data from Dhan OC dict, trying multiple key formats."""
+    for fmt in [f"{strike:.6f}", str(int(strike)), str(strike), f"{strike:.2f}"]:
+        if fmt in oc_data:
+            return oc_data[fmt]
+    return {}
+
+
+def _compute_strike_strength(opt_data: dict, max_oi: float, max_volume: float, is_itm: bool) -> int:
+    """
+    Compute trading strength score (0-100) for one side (CE or PE) of a strike.
+    Factors: OI concentration, OI buildup, Volume, IV, Delta, Bid-Ask spread.
+    """
+    if not opt_data:
+        return 0
+    score = 0.0
+
+    # 1. OI Concentration (0-20): High OI = strong wall + good liquidity
+    oi = opt_data.get('oi', 0)
+    if max_oi > 0:
+        score += 20 * min(1.0, oi / max_oi)
+
+    # 2. OI Change / Buildup (0-20): Positive change = fresh interest
+    prev_oi = opt_data.get('previous_oi', 0)
+    if prev_oi > 0:
+        change_pct = (oi - prev_oi) / prev_oi
+        score += max(0, min(20, 10 + change_pct * 10))
+    elif oi > 0:
+        score += 10
+
+    # 3. Volume Activity (0-20): Higher = more active
+    vol = opt_data.get('volume', 0)
+    if max_volume > 0:
+        score += 20 * min(1.0, vol / max_volume)
+
+    # 4. IV Quality (0-15): Sweet spot 12-35% for index options
+    iv = opt_data.get('implied_volatility', 0)
+    if 8 < iv < 60:
+        iv_dist = abs(iv - 22)
+        score += max(0, 15 - iv_dist * 0.4)
+    elif iv > 0:
+        score += 3
+
+    # 5. Delta Proximity (0-10): |delta| near 0.5 = max gamma
+    delta = abs(opt_data.get('greeks', {}).get('delta', 0))
+    if delta > 0:
+        score += max(0, 10 * (1 - abs(delta - 0.5) * 2))
+
+    # 6. Bid-Ask Spread (0-15): Tighter = better execution
+    bid = opt_data.get('top_bid_price', 0)
+    ask = opt_data.get('top_ask_price', 0)
+    if bid > 0 and ask > 0:
+        mid = (bid + ask) / 2
+        spread_pct = (ask - bid) / mid if mid > 0 else 1
+        score += max(0, 15 * (1 - spread_pct * 20))
+
+    return min(100, max(0, int(round(score))))
+
+
+@app.get("/api/option-expiries")
+def option_expiries(symbol: str = Query("NIFTY")):
+    """Return available option expiry dates for a symbol."""
+    oc_cfg = _OC_UNDERLYING.get(symbol.upper())
+    if not oc_cfg:
+        raise HTTPException(status_code=400, detail=f"Unknown symbol: {symbol}")
+    try:
+        expiries = dhan_client.get_expiry_list(
+            underlying_scrip=oc_cfg["scrip"],
+            underlying_seg=oc_cfg["seg"]
+        )
+        return {"symbol": symbol.upper(), "expiries": expiries}
+    except Exception as e:
+        logger.error(f"Expiry list error: {e}")
+        return {"symbol": symbol.upper(), "expiries": [], "error": str(e)}
+
+
+@app.get("/api/option-chain")
+def option_chain(symbol: str = Query("NIFTY"), expiry: str = Query(...)):
+    """
+    Full option chain with all strikes, OI, Greeks, and strength scores.
+    """
+    import re
+    if not re.match(r'^\d{4}-\d{2}-\d{2}$', expiry):
+        raise HTTPException(status_code=400, detail=f"Invalid expiry format: {expiry}")
+
+    oc_cfg = _OC_UNDERLYING.get(symbol.upper())
+    if not oc_cfg:
+        raise HTTPException(status_code=400, detail=f"Unknown symbol: {symbol}")
+
+    try:
+        raw = dhan_client.get_option_chain(
+            underlying_scrip=oc_cfg["scrip"],
+            underlying_seg=oc_cfg["seg"],
+            expiry=expiry
+        )
+    except Exception as e:
+        logger.error(f"Option chain fetch error: {e}")
+        raise HTTPException(status_code=502, detail=str(e))
+
+    oc_data = raw.get("data", {}).get("oc", {})
+    spot_price = raw.get("data", {}).get("last_price", 0)
+
+    if not spot_price:
+        try:
+            inst = InstrumentManager.get_instrument(symbol)
+            if inst:
+                df = dhan_client.get_historical_candles(
+                    security_id=inst.security_id,
+                    exchange_segment=inst.exchange_segment,
+                    instrument=inst.instrument_type,
+                    interval=1, days=1,
+                )
+                if not df.empty:
+                    spot_price = float(df["close"].iloc[-1])
+        except Exception:
+            pass
+
+    strike_round = oc_cfg["strike_round"]
+    atm_strike = round(spot_price / strike_round) * strike_round
+
+    all_strikes = sorted([float(k) for k in oc_data.keys()])
+    if not all_strikes:
+        return {"symbol": symbol.upper(), "spot_price": spot_price, "atm_strike": atm_strike, "strikes": []}
+
+    # Use closest strike as ATM if exact match not found
+    if atm_strike not in all_strikes:
+        atm_strike = min(all_strikes, key=lambda s: abs(s - atm_strike))
+
+    # ── Pre-compute max OI and max Volume for strength normalization ──
+    max_ce_oi = max_pe_oi = max_ce_vol = max_pe_vol = 0
+    for s in all_strikes:
+        sd = _get_strike_data(oc_data, s)
+        ce = sd.get("ce", {})
+        pe = sd.get("pe", {})
+        max_ce_oi = max(max_ce_oi, ce.get("oi", 0))
+        max_pe_oi = max(max_pe_oi, pe.get("oi", 0))
+        max_ce_vol = max(max_ce_vol, ce.get("volume", 0))
+        max_pe_vol = max(max_pe_vol, pe.get("volume", 0))
+
+    # ── Build complete option chain ──
+    strikes_out = []
+    for s in all_strikes:
+        sd = _get_strike_data(oc_data, s)
+        ce = sd.get("ce", {})
+        pe = sd.get("pe", {})
+        ce_sid = ce.get("security_id", 0)
+        pe_sid = pe.get("security_id", 0)
+        ce_oi = ce.get("oi", 0)
+        pe_oi = pe.get("oi", 0)
+
+        strikes_out.append({
+            "strike": s,
+            "ce_ltp": ce.get("last_price") or ce.get("ltp"),
+            "pe_ltp": pe.get("last_price") or pe.get("ltp"),
+            "ce_oi": ce_oi,
+            "pe_oi": pe_oi,
+            "ce_volume": ce.get("volume", 0),
+            "pe_volume": pe.get("volume", 0),
+            "ce_iv": round(ce.get("implied_volatility", 0), 2),
+            "pe_iv": round(pe.get("implied_volatility", 0), 2),
+            "ce_oi_change": ce_oi - ce.get("previous_oi", 0),
+            "pe_oi_change": pe_oi - pe.get("previous_oi", 0),
+            "ce_delta": round(ce.get("greeks", {}).get("delta", 0), 4),
+            "pe_delta": round(pe.get("greeks", {}).get("delta", 0), 4),
+            "ce_security_id": ce_sid,
+            "pe_security_id": pe_sid,
+            "ce_lot_size": _LOT_SIZE_MAP.get(str(ce_sid), 1),
+            "pe_lot_size": _LOT_SIZE_MAP.get(str(pe_sid), 1),
+            "ce_strength": _compute_strike_strength(ce, max_ce_oi, max_ce_vol, s < spot_price),
+            "pe_strength": _compute_strike_strength(pe, max_pe_oi, max_pe_vol, s > spot_price),
+            "pcr": round(pe_oi / ce_oi, 2) if ce_oi > 0 else 0,
+        })
+
+    _update_position_ltps(symbol.upper(), strikes_out)
+
+    # WS subscription: near-ATM strikes + open positions (not all 265+ strikes)
+    atm_idx = next((i for i, st in enumerate(strikes_out) if st["strike"] == atm_strike), len(strikes_out) // 2)
+    ws_range = 15
+    ws_start = max(0, atm_idx - ws_range)
+    ws_end = min(len(strikes_out), atm_idx + ws_range + 1)
+    ws_strikes = strikes_out[ws_start:ws_end]
+
+    global _oc_pending_subscribe
+    _oc_pending_subscribe = {"symbol": symbol.upper(), "ws_strikes": ws_strikes, "all_strikes": strikes_out}
+
+    return {
+        "symbol": symbol.upper(),
+        "expiry": expiry,
+        "spot_price": spot_price,
+        "atm_strike": atm_strike,
+        "strikes": strikes_out,
+        "max_ce_oi": max_ce_oi,
+        "max_pe_oi": max_pe_oi,
+    }
+
+
+# ══════════════════════════════════════════════════════════════════
+# POSITION TRACKING APIs
+# ══════════════════════════════════════════════════════════════════
+
+def _update_position_ltps(symbol: str, strikes_data: list):
+    """Update current_ltp for all OPEN positions matching these strikes."""
+    import sqlite3
+    try:
+        conn = sqlite3.connect("data/trading_metrics.db")
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, option_type, strike FROM option_positions WHERE UPPER(symbol) = ? AND status = 'OPEN'",
+            (symbol.upper(),)
+        )
+        open_positions = cursor.fetchall()
+        if not open_positions:
+            conn.close()
+            return
+
+        # Build strike -> ltp lookup
+        ltp_map = {}
+        for s in strikes_data:
+            ltp_map[(s["strike"], "CE")] = s.get("ce_ltp")
+            ltp_map[(s["strike"], "PE")] = s.get("pe_ltp")
+
+        for pos in open_positions:
+            new_ltp = ltp_map.get((pos["strike"], pos["option_type"]))
+            if new_ltp is not None:
+                entry_ltp = cursor.execute(
+                    "SELECT entry_ltp, lot_size FROM option_positions WHERE id = ?", (pos["id"],)
+                ).fetchone()
+                lot = (entry_ltp[1] if entry_ltp[1] else 1) if len(entry_ltp) > 1 else 1
+                pnl = (new_ltp - entry_ltp[0]) * lot
+                cursor.execute(
+                    "UPDATE option_positions SET current_ltp = ?, pnl = ? WHERE id = ?",
+                    (new_ltp, pnl, pos["id"])
+                )
+
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        logger.error(f"Position LTP update error: {e}")
+
+class EnterPositionReq(BaseModel):
+    symbol: str
+    option_type: str  # CE or PE
+    strike: float
+    entry_ltp: float
+    security_id: int = 0
+    lot_size: int = 1
+
+
+class ExitPositionReq(BaseModel):
+    position_id: int
+    exit_ltp: float = None  # client-side live LTP (most accurate)
+
+
+def _init_positions_table():
+    """Create option_positions table if not exists."""
+    import sqlite3
+    conn = sqlite3.connect("data/trading_metrics.db")
+    cursor = conn.cursor()
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS option_positions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        option_type TEXT NOT NULL,
+        strike REAL NOT NULL,
+        security_id INTEGER DEFAULT 0,
+        entry_ltp REAL NOT NULL,
+        entry_time TEXT NOT NULL,
+        current_ltp REAL,
+        exit_ltp REAL,
+        exit_time TEXT,
+        pnl REAL DEFAULT 0,
+        status TEXT DEFAULT 'OPEN',
+        outcome TEXT
+    )
+    """)
+    conn.commit()
+    conn.close()
+
+_init_positions_table()
+
+
+@app.post("/api/enter-position")
+def enter_position(req: EnterPositionReq):
+    """Log a new option position entry (internal tracking only)."""
+    import sqlite3
+    from datetime import timezone, timedelta as td
+    ist = timezone(td(hours=5, minutes=30))
+    now_ist = datetime.now(ist).strftime('%Y-%m-%d %H:%M:%S')
+
+    conn = sqlite3.connect("data/trading_metrics.db")
+    cursor = conn.cursor()
+    # Auto-add lot_size column if missing (DB migration)
+    try:
+        cursor.execute("ALTER TABLE option_positions ADD COLUMN lot_size INTEGER DEFAULT 1")
+        conn.commit()
+    except Exception:
+        pass  # column already exists
+
+    cursor.execute("""
+        INSERT INTO option_positions (symbol, option_type, strike, security_id, entry_ltp, entry_time, current_ltp, lot_size, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
+    """, (req.symbol.upper(), req.option_type.upper(), req.strike, req.security_id, req.entry_ltp, now_ist, req.entry_ltp, req.lot_size))
+    pos_id = cursor.lastrowid
+    conn.commit()
+    conn.close()
+
+    logger.info(f"✓ Position ENTERED: {req.option_type} {req.strike} @ {req.entry_ltp} x{req.lot_size} | ID:{pos_id}")
+    return {"id": pos_id, "status": "OPEN", "lot_size": req.lot_size, "message": f"{req.option_type} {req.strike} entered @ {req.entry_ltp} x{req.lot_size}"}
+
+
+@app.post("/api/exit-position")
+def exit_position(req: ExitPositionReq):
+    """Manually exit a position at current LTP. Logs as MANUAL_EXIT."""
+    import sqlite3
+    from datetime import timezone, timedelta as td
+    ist = timezone(td(hours=5, minutes=30))
+    now_ist = datetime.now(ist).strftime('%Y-%m-%d %H:%M:%S')
+
+    conn = sqlite3.connect("data/trading_metrics.db")
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+
+    # Get the position
+    cursor.execute("SELECT * FROM option_positions WHERE id = ? AND status = 'OPEN'", (req.position_id,))
+    row = cursor.fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Position not found or already closed")
+
+    pos = dict(row)
+    # Priority: client live LTP → server WS cache → DB current_ltp → entry_ltp
+    exit_ltp = (
+        req.exit_ltp
+        or OPTION_LTP_CACHE.get(str(pos.get("security_id", 0)))
+        or pos.get("current_ltp")
+        or pos["entry_ltp"]
+    )
+    lot_size = pos.get("lot_size") or 1
+    pnl_per_unit = exit_ltp - pos["entry_ltp"]
+    pnl = pnl_per_unit * lot_size  # P&L = (exit - entry) × lot_size
+
+    cursor.execute("""
+        UPDATE option_positions SET status = 'CLOSED', outcome = 'MANUAL_EXIT',
+        exit_ltp = ?, exit_time = ?, pnl = ? WHERE id = ?
+    """, (exit_ltp, now_ist, pnl, req.position_id))
+    conn.commit()
+    conn.close()
+
+    logger.info(f"✓ Position EXITED: ID:{req.position_id} | {pos['option_type']} {pos['strike']} x{lot_size} | Exit: {exit_ltp} | P&L: ₹{pnl:.2f}")
+    return {
+        "id": req.position_id,
+        "status": "CLOSED",
+        "outcome": "MANUAL_EXIT",
+        "exit_price": exit_ltp,
+        "pnl": pnl,
+        "lot_size": lot_size
+    }
+
+
+@app.get("/api/active-positions")
+def active_positions(symbol: str = Query("NIFTY")):
+    """Return all open positions for a symbol."""
+    import sqlite3
+    conn = sqlite3.connect("data/trading_metrics.db")
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT id, symbol, option_type, strike, security_id, entry_ltp, entry_time, 
+               current_ltp, pnl, status, lot_size
+        FROM option_positions
+        WHERE UPPER(symbol) = ? AND status = 'OPEN'
+        ORDER BY id DESC
+    """, (symbol.upper(),))
+    rows = [dict(r) for r in cursor.fetchall()]
+
+    # Update current_ltp and pnl (lot-based) for each position
+    for row in rows:
+        lot = row.get("lot_size") or 1
+        if row["current_ltp"] is not None:
+            row["pnl"] = (row["current_ltp"] - row["entry_ltp"]) * lot
+        else:
+            row["pnl"] = 0
+
+    conn.close()
+    return {"symbol": symbol.upper(), "positions": rows}
 
 
 @app.websocket("/ws/stream")
