@@ -370,7 +370,7 @@ async def _position_ltp_sync_worker():
             conn = _sq.connect("data/trading_metrics.db")
             conn.row_factory = _sq.Row
             cur = conn.cursor()
-            cur.execute("SELECT id, security_id, entry_ltp, lot_size FROM option_positions WHERE status = 'OPEN' AND security_id > 0")
+            cur.execute("SELECT id, security_id, entry_ltp, lot_size, num_lots FROM option_positions WHERE status = 'OPEN' AND security_id > 0")
             rows = cur.fetchall()
             if not rows:
                 conn.close()
@@ -379,9 +379,12 @@ async def _position_ltp_sync_worker():
                 cached_ltp = OPTION_LTP_CACHE.get(str(r["security_id"]))
                 if cached_ltp is not None:
                     lot = r["lot_size"] if r["lot_size"] else 1
-                    pnl = (cached_ltp - r["entry_ltp"]) * lot
+                    pnl = round((cached_ltp - r["entry_ltp"]) * lot, 2)
                     cur.execute("UPDATE option_positions SET current_ltp = ?, pnl = ? WHERE id = ?",
                                 (cached_ltp, pnl, r["id"]))
+                # Backfill num_lots if NULL
+                if r["num_lots"] is None:
+                    cur.execute("UPDATE option_positions SET num_lots = 1 WHERE id = ?", (r["id"],))
             conn.commit()
             conn.close()
         except Exception as e:
@@ -409,7 +412,7 @@ def health():
 
 @app.get("/api/stats")
 def stats():
-    """Trading P&L stats from actual option positions (today + overall)."""
+    """Trading P&L stats from actual option positions (today + overall + performance)."""
     import sqlite3
     from datetime import timezone, timedelta as td
     ist = timezone(td(hours=5, minutes=30))
@@ -464,20 +467,77 @@ def stats():
         """)
         overall_open = dict(cur.fetchone())
 
-        # Recent closed trades (last 10)
+        # ── Performance Metrics ──
         cur.execute("""
-            SELECT option_type, strike, entry_ltp, exit_ltp, pnl, lot_size,
-                   entry_time, exit_time, symbol
+            SELECT
+                AVG(CASE WHEN pnl > 0 THEN pnl ELSE NULL END) as avg_win,
+                AVG(CASE WHEN pnl < 0 THEN pnl ELSE NULL END) as avg_loss,
+                SUM(CASE WHEN pnl > 0 THEN pnl ELSE 0 END) as total_wins_pnl,
+                SUM(CASE WHEN pnl < 0 THEN ABS(pnl) ELSE 0 END) as total_losses_pnl,
+                SUM(CASE WHEN option_type = 'CE' THEN 1 ELSE 0 END) as ce_trades,
+                SUM(CASE WHEN option_type = 'PE' THEN 1 ELSE 0 END) as pe_trades,
+                AVG(
+                    CASE WHEN exit_time IS NOT NULL AND entry_time IS NOT NULL
+                    THEN (julianday(exit_time) - julianday(entry_time)) * 24 * 60
+                    ELSE NULL END
+                ) as avg_duration_mins
             FROM option_positions
             WHERE status = 'CLOSED'
-            ORDER BY id DESC LIMIT 10
+        """)
+        perf_row = dict(cur.fetchone())
+
+        # Max drawdown and win streak from sequential PnL
+        cur.execute("""
+            SELECT pnl FROM option_positions
+            WHERE status = 'CLOSED' ORDER BY id ASC
+        """)
+        all_pnls = [r['pnl'] for r in cur.fetchall() if r['pnl'] is not None]
+
+        max_dd = 0
+        peak = 0
+        cumulative = 0
+        max_win_streak = 0
+        current_streak = 0
+        for p in all_pnls:
+            cumulative += p
+            if cumulative > peak:
+                peak = cumulative
+            dd = peak - cumulative
+            if dd > max_dd:
+                max_dd = dd
+            if p > 0:
+                current_streak += 1
+                if current_streak > max_win_streak:
+                    max_win_streak = current_streak
+            else:
+                current_streak = 0
+
+        total_wins_pnl = perf_row.get('total_wins_pnl') or 0
+        total_losses_pnl = perf_row.get('total_losses_pnl') or 0
+        profit_factor = round(total_wins_pnl / total_losses_pnl, 2) if total_losses_pnl > 0 else 0
+
+        overall_total_closed = overall["total"] or 0
+        wr = (overall["wins"] or 0) / overall_total_closed if overall_total_closed > 0 else 0
+        avg_win = perf_row.get('avg_win') or 0
+        avg_loss = abs(perf_row.get('avg_loss') or 0)
+        expectancy = round(wr * avg_win - (1 - wr) * avg_loss, 2)
+
+        # Recent closed trades (last 20) with duration
+        cur.execute("""
+            SELECT option_type, strike, entry_ltp, exit_ltp, pnl, lot_size,
+                   entry_time, exit_time, symbol,
+                   CASE WHEN exit_time IS NOT NULL AND entry_time IS NOT NULL
+                   THEN ROUND((julianday(exit_time) - julianday(entry_time)) * 24 * 60, 1)
+                   ELSE NULL END as duration_mins
+            FROM option_positions
+            WHERE status = 'CLOSED'
+            ORDER BY id DESC LIMIT 20
         """)
         recent = [dict(r) for r in cur.fetchall()]
 
         conn.close()
 
         today_total_closed = today["total"] or 0
-        overall_total_closed = overall["total"] or 0
 
         return {
             "today": {
@@ -495,12 +555,23 @@ def stats():
                 "closed_trades": overall_total_closed,
                 "wins": overall["wins"] or 0,
                 "losses": overall["losses"] or 0,
-                "win_rate": round((overall["wins"] or 0) / overall_total_closed * 100, 1) if overall_total_closed > 0 else 0,
+                "win_rate": round(wr * 100, 1),
                 "realized_pnl": round(overall["total_pnl"] or 0, 2),
                 "open_trades": overall_open["open_count"] or 0,
                 "unrealized_pnl": round(overall_open["open_pnl"] or 0, 2),
                 "best_trade": round(overall["best_trade"] or 0, 2),
                 "worst_trade": round(overall["worst_trade"] or 0, 2),
+                "avg_duration_mins": round(perf_row.get('avg_duration_mins') or 0, 1),
+            },
+            "performance": {
+                "avg_win": round(avg_win, 2),
+                "avg_loss": round(avg_loss, 2),
+                "profit_factor": profit_factor,
+                "expectancy": expectancy,
+                "ce_trades": perf_row.get('ce_trades') or 0,
+                "pe_trades": perf_row.get('pe_trades') or 0,
+                "max_drawdown": round(max_dd, 2),
+                "max_win_streak": max_win_streak,
             },
             "recent_trades": recent,
         }
@@ -956,11 +1027,18 @@ class EnterPositionReq(BaseModel):
     entry_ltp: float
     security_id: int = 0
     lot_size: int = 1
+    num_lots: int = 1  # user-facing lot count
 
 
 class ExitPositionReq(BaseModel):
     position_id: int
     exit_ltp: float = None  # client-side live LTP (most accurate)
+    exit_qty: int = 0       # 0 = exit all, >0 = partial exit N lots
+
+
+class AddToPositionReq(BaseModel):
+    position_id: int
+    add_qty: int = 1  # number of lots to add
 
 
 def _init_positions_table():
@@ -975,6 +1053,7 @@ def _init_positions_table():
         option_type TEXT NOT NULL,
         strike REAL NOT NULL,
         security_id INTEGER DEFAULT 0,
+        num_lots INTEGER DEFAULT 1,
         entry_ltp REAL NOT NULL,
         entry_time TEXT NOT NULL,
         current_ltp REAL,
@@ -985,6 +1064,12 @@ def _init_positions_table():
         outcome TEXT
     )
     """)
+    # Migrate existing tables: add missing columns
+    for col, default in [("lot_size", 1), ("num_lots", 1)]:
+        try:
+            cursor.execute(f"ALTER TABLE option_positions ADD COLUMN {col} INTEGER DEFAULT {default}")
+        except Exception:
+            pass  # column already exists
     conn.commit()
     conn.close()
 
@@ -1001,28 +1086,83 @@ def enter_position(req: EnterPositionReq):
 
     conn = sqlite3.connect("data/trading_metrics.db")
     cursor = conn.cursor()
-    # Auto-add lot_size column if missing (DB migration)
-    try:
-        cursor.execute("ALTER TABLE option_positions ADD COLUMN lot_size INTEGER DEFAULT 1")
-        conn.commit()
-    except Exception:
-        pass  # column already exists
+    # Auto-add columns if missing (DB migration)
+    for col, default in [("lot_size", 1), ("num_lots", 1)]:
+        try:
+            cursor.execute(f"ALTER TABLE option_positions ADD COLUMN {col} INTEGER DEFAULT {default}")
+            conn.commit()
+        except Exception:
+            pass  # column already exists
 
     cursor.execute("""
-        INSERT INTO option_positions (symbol, option_type, strike, security_id, entry_ltp, entry_time, current_ltp, lot_size, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
-    """, (req.symbol.upper(), req.option_type.upper(), req.strike, req.security_id, req.entry_ltp, now_ist, req.entry_ltp, req.lot_size))
+        INSERT INTO option_positions (symbol, option_type, strike, security_id, entry_ltp, entry_time, current_ltp, lot_size, num_lots, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
+    """, (req.symbol.upper(), req.option_type.upper(), req.strike, req.security_id, req.entry_ltp, now_ist, req.entry_ltp, req.lot_size, req.num_lots))
     pos_id = cursor.lastrowid
     conn.commit()
     conn.close()
 
-    logger.info(f"✓ Position ENTERED: {req.option_type} {req.strike} @ {req.entry_ltp} x{req.lot_size} | ID:{pos_id}")
-    return {"id": pos_id, "status": "OPEN", "lot_size": req.lot_size, "message": f"{req.option_type} {req.strike} entered @ {req.entry_ltp} x{req.lot_size}"}
+    logger.info(f"✓ Position ENTERED: {req.option_type} {req.strike} @ {req.entry_ltp} x{req.num_lots} lots (size:{req.lot_size}) | ID:{pos_id}")
+    return {"id": pos_id, "status": "OPEN", "lot_size": req.lot_size, "num_lots": req.num_lots, "message": f"{req.option_type} {req.strike} entered @ {req.entry_ltp} x{req.num_lots}"}
+
+
+@app.post("/api/add-to-position")
+def add_to_position(req: AddToPositionReq):
+    """Add lots to an existing position with weighted average entry price."""
+    import sqlite3
+    conn = sqlite3.connect("data/trading_metrics.db")
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+
+    cursor.execute("SELECT * FROM option_positions WHERE id = ? AND status = 'OPEN'", (req.position_id,))
+    row = cursor.fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Position not found or already closed")
+
+    pos = dict(row)
+    old_lot_size = pos.get("lot_size") or 1
+    old_num_lots = pos.get("num_lots") or 1
+    old_entry = pos["entry_ltp"]
+    # Derive per-lot size from existing position
+    per_lot = old_lot_size / old_num_lots if old_num_lots > 0 else old_lot_size
+    # Use live LTP from cache → DB current_ltp → fallback to old entry
+    current_ltp = (
+        OPTION_LTP_CACHE.get(str(pos.get("security_id", 0)))
+        or pos.get("current_ltp")
+        or old_entry
+    )
+    add_qty = max(1, req.add_qty)  # number of lots to add
+    add_units = int(per_lot * add_qty)
+    new_lot_size = old_lot_size + add_units
+    new_num_lots = old_num_lots + add_qty
+    # Weighted average entry price (by total units)
+    new_entry = (old_entry * old_lot_size + current_ltp * add_units) / new_lot_size
+    new_pnl = (current_ltp - new_entry) * new_lot_size
+
+    cursor.execute(
+        "UPDATE option_positions SET entry_ltp = ?, lot_size = ?, num_lots = ?, current_ltp = ?, pnl = ? WHERE id = ?",
+        (round(new_entry, 2), new_lot_size, new_num_lots, current_ltp, round(new_pnl, 2), req.position_id)
+    )
+    conn.commit()
+    conn.close()
+
+    logger.info(f"✓ Position ADDED: ID:{req.position_id} | +{add_qty} lots @ {current_ltp} | Avg: {new_entry:.2f} | Total: x{new_num_lots}")
+    return {
+        "id": req.position_id,
+        "status": "OPEN",
+        "entry_ltp": round(new_entry, 2),
+        "lot_size": new_lot_size,
+        "num_lots": new_num_lots,
+        "current_ltp": current_ltp,
+        "pnl": round(new_pnl, 2),
+        "message": f"Added {add_qty} lots @ {current_ltp} | Avg entry: {new_entry:.2f} x{new_num_lots}"
+    }
 
 
 @app.post("/api/exit-position")
 def exit_position(req: ExitPositionReq):
-    """Manually exit a position at current LTP. Logs as MANUAL_EXIT."""
+    """Exit a position fully or partially. exit_qty=0 means exit all."""
     import sqlite3
     from datetime import timezone, timedelta as td
     ist = timezone(td(hours=5, minutes=30))
@@ -1047,26 +1187,49 @@ def exit_position(req: ExitPositionReq):
         or pos.get("current_ltp")
         or pos["entry_ltp"]
     )
-    lot_size = pos.get("lot_size") or 1
-    pnl_per_unit = exit_ltp - pos["entry_ltp"]
-    pnl = pnl_per_unit * lot_size  # P&L = (exit - entry) × lot_size
+    total_num_lots = pos.get("num_lots") or 1
+    total_lot_size = pos.get("lot_size") or 1
+    per_lot = total_lot_size / total_num_lots if total_num_lots > 0 else total_lot_size
+    entry_ltp = pos["entry_ltp"]
 
-    cursor.execute("""
-        UPDATE option_positions SET status = 'CLOSED', outcome = 'MANUAL_EXIT',
-        exit_ltp = ?, exit_time = ?, pnl = ? WHERE id = ?
-    """, (exit_ltp, now_ist, pnl, req.position_id))
-    conn.commit()
-    conn.close()
+    # Determine exit quantity
+    exit_qty = req.exit_qty if req.exit_qty > 0 else total_num_lots
+    is_full_exit = exit_qty >= total_num_lots
 
-    logger.info(f"✓ Position EXITED: ID:{req.position_id} | {pos['option_type']} {pos['strike']} x{lot_size} | Exit: {exit_ltp} | P&L: ₹{pnl:.2f}")
-    return {
-        "id": req.position_id,
-        "status": "CLOSED",
-        "outcome": "MANUAL_EXIT",
-        "exit_price": exit_ltp,
-        "pnl": pnl,
-        "lot_size": lot_size
-    }
+    if is_full_exit:
+        # Full exit — close entire position
+        pnl = (exit_ltp - entry_ltp) * total_lot_size
+        cursor.execute("""
+            UPDATE option_positions SET status = 'CLOSED', outcome = 'MANUAL_EXIT',
+            exit_ltp = ?, exit_time = ?, pnl = ? WHERE id = ?
+        """, (exit_ltp, now_ist, round(pnl, 2), req.position_id))
+        conn.commit()
+        conn.close()
+        logger.info(f"✓ Position FULL EXIT: ID:{req.position_id} | {pos['option_type']} {pos['strike']} x{total_num_lots} | Exit: {exit_ltp} | P&L: ₹{pnl:.2f}")
+        return {
+            "id": req.position_id, "status": "CLOSED", "outcome": "MANUAL_EXIT",
+            "exit_price": exit_ltp, "pnl": round(pnl, 2), "lot_size": total_lot_size,
+            "num_lots": 0, "exited_lots": total_num_lots, "partial": False
+        }
+    else:
+        # Partial exit — reduce lots, keep position open
+        exit_units = int(per_lot * exit_qty)
+        remain_lots = total_num_lots - exit_qty
+        remain_lot_size = total_lot_size - exit_units
+        exited_pnl = (exit_ltp - entry_ltp) * exit_units
+        remain_pnl = (exit_ltp - entry_ltp) * remain_lot_size
+
+        cursor.execute("""
+            UPDATE option_positions SET lot_size = ?, num_lots = ?, current_ltp = ?, pnl = ? WHERE id = ?
+        """, (remain_lot_size, remain_lots, exit_ltp, round(remain_pnl, 2), req.position_id))
+        conn.commit()
+        conn.close()
+        logger.info(f"✓ Position PARTIAL EXIT: ID:{req.position_id} | {pos['option_type']} {pos['strike']} -{exit_qty} lots @ {exit_ltp} | Booked: ₹{exited_pnl:.2f} | Remaining: x{remain_lots}")
+        return {
+            "id": req.position_id, "status": "OPEN", "outcome": "PARTIAL_EXIT",
+            "exit_price": exit_ltp, "pnl": round(exited_pnl, 2), "lot_size": remain_lot_size,
+            "num_lots": remain_lots, "exited_lots": exit_qty, "partial": True
+        }
 
 
 @app.get("/api/active-positions")
@@ -1078,18 +1241,21 @@ def active_positions(symbol: str = Query("NIFTY")):
     cursor = conn.cursor()
     cursor.execute("""
         SELECT id, symbol, option_type, strike, security_id, entry_ltp, entry_time, 
-               current_ltp, pnl, status, lot_size
+               current_ltp, pnl, status, lot_size, num_lots
         FROM option_positions
         WHERE UPPER(symbol) = ? AND status = 'OPEN'
-        ORDER BY id DESC
+        ORDER BY id ASC
     """, (symbol.upper(),))
     rows = [dict(r) for r in cursor.fetchall()]
 
     # Update current_ltp and pnl (lot-based) for each position
     for row in rows:
         lot = row.get("lot_size") or 1
+        # Ensure num_lots is always set (backfill for old rows)
+        if not row.get("num_lots"):
+            row["num_lots"] = 1
         if row["current_ltp"] is not None:
-            row["pnl"] = (row["current_ltp"] - row["entry_ltp"]) * lot
+            row["pnl"] = round((row["current_ltp"] - row["entry_ltp"]) * lot, 2)
         else:
             row["pnl"] = 0
 

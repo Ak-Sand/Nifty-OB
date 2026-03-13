@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NIFTY/SENSEX Levels Dashboard</title>
-  <link rel="stylesheet" href="/static/styles.css?v=22" />
+  <link rel="stylesheet" href="/static/styles.css?v=34" />
   <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -17,30 +17,76 @@
           <p>Live candlestick chart with ML-based levels</p>
         </div>
       </div>
+      <div class="header-center">
+        <div class="segmented">
+          <button class="seg-btn active" data-symbol="NIFTY">NIFTY</button>
+          <button class="seg-btn" data-symbol="SENSEX">SENSEX</button>
+        </div>
+      </div>
       <div class="header-right">
-        <div class="signal-badge">
-          <span class="label">Signal</span>
-          <span id="signalDisplay" class="signal-value">--</span>
-        </div>
-        <div class="price-card">
-          <span class="label">Last Price</span>
-          <span id="lastPrice" class="value">--</span>
-        </div>
-        <div class="price-card">
-          <span class="label">Updated</span>
-          <span id="lastUpdated" class="value">--</span>
-          <span style="font-size: 10px; color: #9ca3af;">(IST)</span>
-        </div>
+        <span id="lastUpdated" class="header-time">--</span>
       </div>
     </header>
 
-    <section class="controls">
-      <div class="segmented">
-        <button class="seg-btn active" data-symbol="NIFTY">NIFTY</button>
-        <button class="seg-btn" data-symbol="SENSEX">SENSEX</button>
+    <!-- Levels Bar (2-row compact card) -->
+    <section class="levels-bar" id="levelsBar">
+      <div class="lb-row1">
+        <div class="lb-direction">
+          <span id="direction" class="lb-dir-badge">--</span>
+        </div>
+        <div class="lb-meters">
+          <div class="lb-meter">
+            <span class="lb-meter-label">SIGNAL STRENGTH</span>
+            <div class="lb-meter-track"><div class="lb-meter-fill" id="signalStrFill" style="width:0%"></div></div>
+            <span class="lb-meter-val" id="signalStrVal">--</span>
+          </div>
+        </div>
+        <div class="lb-oi-flow">
+          <div class="lb-oi-item" title="Put-Call Ratio: >1 = Bullish (support below), <1 = Bearish (resistance above)">
+            <span class="lb-oi-label">PCR</span>
+            <span class="lb-oi-val" id="optPCR">--</span>
+          </div>
+          <div class="lb-oi-item" title="Call OI = Resistance overhead. High = Bearish pressure (sellers capping upside)">
+            <span class="lb-oi-label">CE OI ▼</span>
+            <span class="lb-oi-val" id="optCeOI">--</span>
+          </div>
+          <div class="lb-oi-item" title="Put OI = Support below. High = Bullish floor (sellers defending downside)">
+            <span class="lb-oi-label">PE OI ▲</span>
+            <span class="lb-oi-val" id="optPeOI">--</span>
+          </div>
+          <div class="lb-oi-item" title="IV Skew (PE IV - CE IV): Positive = Fear/Bearish, Negative = Calm/Bullish">
+            <span class="lb-oi-label">IV Skew</span>
+            <span class="lb-oi-val" id="optIVSkew">--</span>
+          </div>
+          <div class="lb-oi-item" title="Volume+OI flow bias: CALL = Bullish activity, PUT = Bearish activity">
+            <span class="lb-oi-label">Flow</span>
+            <span class="lb-oi-val" id="optFlow">--</span>
+          </div>
+        </div>
+        <div class="lb-note"><span id="note">--</span></div>
+        <button id="refreshBtn" class="lb-gen-btn">⚡ Generate</button>
       </div>
-      <div class="actions">
-        <button id="refreshBtn" class="primary">Generate Levels</button>
+      <div class="lb-row2">
+        <div class="lb-val lb-val-entry" id="lvEntry">
+          <span class="lb-icon">◎</span>
+          <div><span class="lb-label">Entry</span><span class="lb-num" id="entry">--</span></div>
+        </div>
+        <div class="lb-val lb-val-target" id="lvTarget">
+          <span class="lb-icon">🎯</span>
+          <div><span class="lb-label">Target</span><span class="lb-num" id="target">--</span></div>
+        </div>
+        <div class="lb-val lb-val-sl" id="lvSL">
+          <span class="lb-icon">🛡️</span>
+          <div><span class="lb-label">Stop Loss</span><span class="lb-num" id="stoploss">--</span></div>
+        </div>
+        <div class="lb-val lb-val-rr">
+          <span class="lb-icon">⚖️</span>
+          <div><span class="lb-label">R:R</span><span class="lb-num" id="rr">--</span></div>
+        </div>
+        <div class="lb-val lb-val-zone">
+          <span class="lb-icon">📍</span>
+          <div><span class="lb-label">Zone</span><span class="lb-num" id="zone">--</span></div>
+        </div>
       </div>
     </section>
 
@@ -52,8 +98,8 @@
       <section class="chart-card">
         <div id="chart" class="chart"></div>
         <div class="legend">
-          <div><span class="dot long"></span> LONG</div>
-          <div><span class="dot short"></span> SHORT</div>
+          <div><span class="dot long"></span> CALL</div>
+          <div><span class="dot short"></span> PUT</div>
           <div><span class="dot entry"></span> ENTRY</div>
           <div><span class="dot target"></span> TARGET</div>
           <div><span class="dot sl"></span> STOPLOSS</div>
@@ -61,66 +107,30 @@
       </section>
 
       <aside class="sidebar">
-        <!-- Sidebar Tabs -->
         <div class="sidebar-tabs">
-          <button class="sidebar-tab active" data-tab="levels">Levels</button>
-          <button class="sidebar-tab" data-tab="options">Options</button>
+          <button class="sidebar-tab active" data-tab="options">Options</button>
           <button class="sidebar-tab" data-tab="history">History</button>
-          <button class="sidebar-tab" data-tab="stats">Stats</button>
-        </div>
-
-        <!-- Tab: Levels (default) -->
-        <div class="tab-content active" id="tab-levels">
-          <section class="levels-card">
-            <h2>Trading Levels</h2>
-            <div class="levels-grid">
-              <div class="level-item">
-                <span class="label">Direction</span>
-                <span id="direction" class="value">--</span>
-              </div>
-              <div class="level-item">
-                <span class="label">Confidence</span>
-                <span id="confidence" class="value">--</span>
-              </div>
-              <div class="level-item">
-                <span class="label">Quality</span>
-                <span id="quality" class="value">--</span>
-              </div>
-              <div class="level-item">
-                <span class="label">Entry</span>
-                <span id="entry" class="value">--</span>
-              </div>
-              <div class="level-item">
-                <span class="label">Target</span>
-                <span id="target" class="value">--</span>
-              </div>
-              <div class="level-item">
-                <span class="label">Stop Loss</span>
-                <span id="stoploss" class="value">--</span>
-              </div>
-              <div class="level-item">
-                <span class="label">Risk:Reward</span>
-                <span id="rr" class="value">--</span>
-              </div>
-            </div>
-            <div class="meta">
-              <div><strong>Zone:</strong> <span id="zone">--</span></div>
-              <div><strong>Note:</strong> <span id="note">--</span></div>
-            </div>
-          </section>
         </div>
 
         <!-- Tab: Options Chain -->
-        <div class="tab-content" id="tab-options">
+        <div class="tab-content active" id="tab-options">
           <section class="options-card">
             <div class="oc-header">
               <h2>Option Chain</h2>
               <span class="oc-spot-badge" id="ocSpotPrice">Spot: --</span>
               <button id="ocRefreshBtn" class="small-btn">Refresh</button>
             </div>
-            <div class="oc-expiry-row">
-              <span class="label">Expiry:</span>
-              <select id="ocExpirySelect"><option>Loading...</option></select>
+            <div class="oc-controls-row">
+              <div class="oc-expiry-row">
+                <span class="label">Expiry:</span>
+                <select id="ocExpirySelect"><option>Loading...</option></select>
+              </div>
+              <div class="oc-qty-row">
+                <span class="label">Lots:</span>
+                <button class="qty-btn" id="qtyMinus">−</button>
+                <input type="number" id="qtyInput" value="1" min="1" max="100" class="qty-input" />
+                <button class="qty-btn" id="qtyPlus">+</button>
+              </div>
             </div>
             <div class="oc-table-wrap">
               <table class="oc-table" id="ocTable">
@@ -140,7 +150,6 @@
                 </tbody>
               </table>
             </div>
-            <!-- Active Positions -->
             <div class="positions-panel">
               <div class="positions-header">
                 <h3>Active Positions</h3>
@@ -170,86 +179,72 @@
             </div>
           </section>
         </div>
-
-        <!-- Tab: Stats -->
-        <div class="tab-content" id="tab-stats">
-          <section class="stats-card">
-            <h2>📊 Trading P&amp;L</h2>
-
-            <!-- Today -->
-            <div class="stats-section-label">Today</div>
-            <div class="stats-grid">
-              <div class="stat-item">
-                <span class="stat-value" id="todayTrades">0</span>
-                <span class="stat-label">Trades</span>
-              </div>
-              <div class="stat-item win">
-                <span class="stat-value" id="todayWins">0</span>
-                <span class="stat-label">Wins</span>
-              </div>
-              <div class="stat-item danger">
-                <span class="stat-value" id="todayLosses">0</span>
-                <span class="stat-label">Losses</span>
-              </div>
-              <div class="stat-item">
-                <span class="stat-value" id="todayWinRate">--%</span>
-                <span class="stat-label">Win Rate</span>
-              </div>
-              <div class="stat-item">
-                <span class="stat-value" id="todayPnl">₹0</span>
-                <span class="stat-label">Realized P&amp;L</span>
-              </div>
-              <div class="stat-item">
-                <span class="stat-value" id="todayOpen">₹0</span>
-                <span class="stat-label">Unrealized</span>
-              </div>
-            </div>
-
-            <!-- Overall -->
-            <div class="stats-section-label" style="margin-top:12px;">Overall</div>
-            <div class="stats-grid">
-              <div class="stat-item">
-                <span class="stat-value" id="overallTrades">0</span>
-                <span class="stat-label">Trades</span>
-              </div>
-              <div class="stat-item win">
-                <span class="stat-value" id="overallWins">0</span>
-                <span class="stat-label">Wins</span>
-              </div>
-              <div class="stat-item danger">
-                <span class="stat-value" id="overallLosses">0</span>
-                <span class="stat-label">Losses</span>
-              </div>
-              <div class="stat-item">
-                <span class="stat-value" id="overallWinRate">--%</span>
-                <span class="stat-label">Win Rate</span>
-              </div>
-              <div class="stat-item">
-                <span class="stat-value" id="overallPnl">₹0</span>
-                <span class="stat-label">Total P&amp;L</span>
-              </div>
-              <div class="stat-item">
-                <span class="stat-value" id="overallBest">₹0</span>
-                <span class="stat-label">Best Trade</span>
-              </div>
-            </div>
-
-            <!-- Recent trades -->
-            <div class="stats-section-label" style="margin-top:12px;">Recent Trades</div>
-            <div id="recentTradesList" class="recent-trades-list">
-              <div class="positions-empty">No trades yet</div>
-            </div>
-
-            <div class="stats-footer">
-              <span id="statsNote">--</span>
-              <button id="refreshStats" class="small-btn">Refresh</button>
-            </div>
-          </section>
-        </div>
       </aside>
     </main>
+
+    <!-- Full Stats Section (scroll down) -->
+    <section class="stats-full" id="statsSection">
+      <div class="stats-header-bar">
+        <h2>📊 Trading Performance</h2>
+        <button id="refreshStats" class="small-btn">Refresh</button>
+      </div>
+      <div class="stats-cards-row">
+        <div class="stats-card-block">
+          <div class="stats-block-title">Today</div>
+          <div class="stats-block-grid">
+            <div class="sb-item"><span class="sb-val" id="todayTrades">0</span><span class="sb-lbl">Trades</span></div>
+            <div class="sb-item win"><span class="sb-val" id="todayWins">0</span><span class="sb-lbl">Wins</span></div>
+            <div class="sb-item danger"><span class="sb-val" id="todayLosses">0</span><span class="sb-lbl">Losses</span></div>
+            <div class="sb-item"><span class="sb-val" id="todayWinRate">--%</span><span class="sb-lbl">Win Rate</span></div>
+            <div class="sb-item"><span class="sb-val" id="todayPnl">₹0</span><span class="sb-lbl">Realized</span></div>
+            <div class="sb-item"><span class="sb-val" id="todayOpen">₹0</span><span class="sb-lbl">Unrealized</span></div>
+            <div class="sb-item"><span class="sb-val" id="todayBest">₹0</span><span class="sb-lbl">Best</span></div>
+            <div class="sb-item"><span class="sb-val" id="todayWorst">₹0</span><span class="sb-lbl">Worst</span></div>
+          </div>
+        </div>
+        <div class="stats-card-block">
+          <div class="stats-block-title">Overall</div>
+          <div class="stats-block-grid">
+            <div class="sb-item"><span class="sb-val" id="overallTrades">0</span><span class="sb-lbl">Trades</span></div>
+            <div class="sb-item win"><span class="sb-val" id="overallWins">0</span><span class="sb-lbl">Wins</span></div>
+            <div class="sb-item danger"><span class="sb-val" id="overallLosses">0</span><span class="sb-lbl">Losses</span></div>
+            <div class="sb-item"><span class="sb-val" id="overallWinRate">--%</span><span class="sb-lbl">Win Rate</span></div>
+            <div class="sb-item"><span class="sb-val" id="overallPnl">₹0</span><span class="sb-lbl">Total P&amp;L</span></div>
+            <div class="sb-item"><span class="sb-val" id="overallBest">₹0</span><span class="sb-lbl">Best</span></div>
+            <div class="sb-item"><span class="sb-val" id="overallWorst">₹0</span><span class="sb-lbl">Worst</span></div>
+            <div class="sb-item"><span class="sb-val" id="overallAvgDur">--</span><span class="sb-lbl">Avg Duration</span></div>
+          </div>
+        </div>
+        <div class="stats-card-block">
+          <div class="stats-block-title">Performance</div>
+          <div class="stats-block-grid">
+            <div class="sb-item"><span class="sb-val" id="perfAvgWin">₹0</span><span class="sb-lbl">Avg Win</span></div>
+            <div class="sb-item"><span class="sb-val" id="perfAvgLoss">₹0</span><span class="sb-lbl">Avg Loss</span></div>
+            <div class="sb-item"><span class="sb-val" id="perfFactor">--</span><span class="sb-lbl">Profit Factor</span></div>
+            <div class="sb-item"><span class="sb-val" id="perfExpectancy">₹0</span><span class="sb-lbl">Expectancy</span></div>
+            <div class="sb-item"><span class="sb-val" id="perfCeTrades">0</span><span class="sb-lbl">CE Trades</span></div>
+            <div class="sb-item"><span class="sb-val" id="perfPeTrades">0</span><span class="sb-lbl">PE Trades</span></div>
+            <div class="sb-item"><span class="sb-val" id="perfMaxDD">₹0</span><span class="sb-lbl">Max DD</span></div>
+            <div class="sb-item"><span class="sb-val" id="perfStreak">0</span><span class="sb-lbl">Win Streak</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="stats-trades-section">
+        <div class="stats-block-title">Recent Trades</div>
+        <div class="stats-trades-wrap">
+          <table class="stats-trades-table">
+            <thead>
+              <tr><th>#</th><th>Symbol</th><th>Type</th><th>Strike</th><th>Entry</th><th>Exit</th><th>Lots</th><th>P&amp;L</th><th>Duration</th><th>Time</th></tr>
+            </thead>
+            <tbody id="recentTradesBody">
+              <tr><td colspan="10" class="oc-empty">No trades yet</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
   </div>
 
-  <script src="/static/app.js?v=22"></script>
+  <script src="/static/app.js?v=34"></script>
 </body>
 </html>

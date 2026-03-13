@@ -259,9 +259,9 @@ class TradingLevelsGenerator:
         
         exit_price = entry + target_atr
         
-        # STOPLOSS: Below entry by ATR * multiplier (CAPPED at 13 points max)
+        # STOPLOSS: Below entry by ATR * multiplier (CAPPED at 20 points max)
         calculated_sl_distance = atr * self.atr_multiplier
-        max_sl_points = 13.0  # Rs.900 / 65 lot size = 13.8, using 13 for safety
+        max_sl_points = 20.0  # Wider SL for realistic R:R (target 1:10-15)
         sl_distance = min(calculated_sl_distance, max_sl_points)
         sl_price = entry - sl_distance
         
@@ -320,9 +320,9 @@ class TradingLevelsGenerator:
         
         exit_price = entry - target_atr
         
-        # STOPLOSS: Above entry by ATR * multiplier (CAPPED at 13 points max)
+        # STOPLOSS: Above entry by ATR * multiplier (CAPPED at 20 points max)
         calculated_sl_distance = atr * self.atr_multiplier
-        max_sl_points = 13.0  # Rs.900 / 65 lot size = 13.8, using 13 for safety
+        max_sl_points = 20.0  # Wider SL for realistic R:R (target 1:10-15)
         sl_distance = min(calculated_sl_distance, max_sl_points)
         sl_price = entry + sl_distance
         

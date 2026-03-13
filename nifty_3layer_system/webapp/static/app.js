@@ -1,6 +1,6 @@
 /* ================================================================
-   NIFTY/SENSEX Levels Dashboard – app.js v22
-   Adds: Option chain tab with multi-position tracking
+   NIFTY/SENSEX Levels Dashboard – app.js v25
+   Full option chain + levels bar + stats section + qty handling
    ================================================================ */
 
 // Suppress lightweight-charts "Value is null" noise
@@ -15,12 +15,8 @@ console.error = function (...a) {
 
 // ── DOM refs ──
 const chartContainer = document.getElementById('chart');
-const lastPriceEl    = document.getElementById('lastPrice');
 const lastUpdatedEl  = document.getElementById('lastUpdated');
-const signalDisplay  = document.getElementById('signalDisplay');
 const directionEl    = document.getElementById('direction');
-const confidenceEl   = document.getElementById('confidence');
-const qualityEl      = document.getElementById('quality');
 const entryEl        = document.getElementById('entry');
 const targetEl       = document.getElementById('target');
 const stoplossEl     = document.getElementById('stoploss');
@@ -30,7 +26,9 @@ const noteEl         = document.getElementById('note');
 const refreshBtn     = document.getElementById('refreshBtn');
 const symbolButtons  = document.querySelectorAll('.seg-btn');
 const statusText     = document.getElementById('statusText');
-const signalBadge    = document.querySelector('.signal-badge');
+const signalStrFill  = document.getElementById('signalStrFill');
+const signalStrVal   = document.getElementById('signalStrVal');
+const qtyInput       = document.getElementById('qtyInput');
 
 // ── State ──
 let activeSymbol = sessionStorage.getItem('activeSymbol') || 'NIFTY';
@@ -64,6 +62,31 @@ function safeUpdate(series, bar) {
   try { series.update(bar); return true; } catch (e) { console.error('update fail', e); return false; }
 }
 
+function _scrollToToday(candles) {
+  if (!chart || !candles || !candles.length) { if (chart) chart.timeScale().fitContent(); return; }
+
+  const nowIst = Math.floor(Date.now() / 1000) + IST_OFFSET;
+  const todayMidnightIst = Math.floor(nowIst / 86400) * 86400;
+  const todayOpenIst  = todayMidnightIst + 9 * 3600 + 15 * 60;
+
+  const firstTodayIdx = candles.findIndex(c => c.time >= todayOpenIst);
+
+  if (firstTodayIdx >= 0) {
+    // Show ~1 previous day of candles (~75 bars per day) for proper zoom
+    const fromBar = Math.max(0, firstTodayIdx - 75);
+    setTimeout(() => {
+      try {
+        chart.timeScale().setVisibleLogicalRange({
+          from: fromBar,
+          to: candles.length + 15,
+        });
+      } catch(e) { chart.timeScale().fitContent(); }
+    }, 150);
+  } else {
+    chart.timeScale().fitContent();
+  }
+}
+
 // ══════════════════════════════════════════════════════════════════
 // CHART
 // ══════════════════════════════════════════════════════════════════
@@ -83,7 +106,19 @@ function initChart() {
     chart = window.LightweightCharts.createChart(chartContainer, {
       layout: { background: { color: '#111827' }, textColor: '#e5e7eb' },
       grid:   { vertLines: { color: '#1f2937' }, horzLines: { color: '#1f2937' } },
-      timeScale: { timeVisible: true, secondsVisible: false, borderColor: '#1f2937' },
+      timeScale: {
+        timeVisible: true, secondsVisible: false, borderColor: '#1f2937',
+        rightOffset: 12,
+        tickMarkFormatter: (time, tickMarkType) => {
+          const d = new Date(time * 1000);
+          const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+          if (tickMarkType <= 1) return `${months[d.getUTCMonth()]} '${String(d.getUTCFullYear()).slice(2)}`;
+          if (tickMarkType === 2) return `${d.getUTCDate()} ${months[d.getUTCMonth()]}`;
+          const h = d.getUTCHours().toString().padStart(2, '0');
+          const m = d.getUTCMinutes().toString().padStart(2, '0');
+          return `${h}:${m}`;
+        },
+      },
       rightPriceScale: { borderColor: '#1f2937', scaleMargins: { top: 0.1, bottom: 0.1 } },
       crosshair: { mode: window.LightweightCharts.CrosshairMode.Normal },
       handleScroll: { mouseWheel: true, pressedMouseMove: true },
@@ -133,8 +168,8 @@ function setPriceLines(levels) {
   clearPriceLines();
 
   const isBuy = levels.direction === 'BUY';
-  priceLines.push(candleSeries.createPriceLine({ price: entryVal,  color: isBuy ? '#22c55e' : '#ef4444', lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: isBuy ? 'Buy' : 'Sell' }));
-  priceLines.push(candleSeries.createPriceLine({ price: targetVal, color: '#a855f7', lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: isBuy ? 'Long TP' : 'Short TP' }));
+  priceLines.push(candleSeries.createPriceLine({ price: entryVal,  color: isBuy ? '#22c55e' : '#ef4444', lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: isBuy ? 'Call' : 'Put' }));
+  priceLines.push(candleSeries.createPriceLine({ price: targetVal, color: '#a855f7', lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: isBuy ? 'Call TP' : 'Put TP' }));
   priceLines.push(candleSeries.createPriceLine({ price: stopVal,   color: '#6b7280', lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: 'SL' }));
 
   // Marker on last candle
@@ -145,7 +180,7 @@ function setPriceLines(levels) {
       position: isBuy ? 'belowBar' : 'aboveBar',
       color: isBuy ? '#22c55e' : '#ef4444',
       shape: isBuy ? 'arrowUp' : 'arrowDown',
-      text: isBuy ? 'LONG' : 'SHORT',
+      text: isBuy ? 'CALL' : 'PUT',
     }]);
   }
 
@@ -157,30 +192,33 @@ function setPriceLines(levels) {
 // LEVELS CARD
 // ══════════════════════════════════════════════════════════════════
 function updateLevelsCard(levels) {
-  directionEl.textContent = levels.direction;
-  directionEl.style.color = levels.direction === 'BUY' ? '#22c55e' : '#ef4444';
-  directionEl.style.fontWeight = 'bold';
+  // Direction badge – CALL / PUT
+  const isBuy = levels.direction === 'BUY';
+  directionEl.textContent = isBuy ? 'CALL' : 'PUT';
+  directionEl.className = 'lb-dir-badge ' + (isBuy ? 'long' : 'short');
 
-  if (signalBadge && signalDisplay) {
-    signalBadge.className = 'signal-badge ' + (levels.direction === 'BUY' ? 'long' : 'short');
-    signalDisplay.textContent = levels.direction === 'BUY' ? 'LONG' : 'SHORT';
+  // Signal Strength = combined confidence + quality + R:R
+  const conf = levels.confidence || 0;
+  const qual = levels.quality_score || 0;
+  const rrVal = levels.risk_reward_ratio || 0;
+  const rrScore = Math.min(rrVal / 3 * 100, 100);
+  const sigStr = Math.round(conf * 0.4 + qual * 0.4 + rrScore * 0.2);
+  if (signalStrFill) {
+    signalStrFill.style.width = `${sigStr}%`;
+    signalStrFill.style.background = sigStr >= 65 ? 'var(--green)' : sigStr >= 40 ? 'var(--yellow)' : 'var(--red)';
   }
-  confidenceEl.textContent = levels.confidence != null ? `${levels.confidence.toFixed(1)}%` : '--';
-
-  if (qualityEl) {
-    const q = levels.quality_score;
-    if (q != null) {
-      qualityEl.textContent = `${q.toFixed(0)}%`;
-      qualityEl.style.color = q >= 70 ? '#22c55e' : q >= 50 ? '#eab308' : '#ef4444';
-    } else { qualityEl.textContent = '--'; qualityEl.style.color = '#6b7280'; }
+  if (signalStrVal) {
+    signalStrVal.textContent = `${sigStr}%`;
+    signalStrVal.style.color = sigStr >= 65 ? 'var(--green)' : sigStr >= 40 ? 'var(--yellow)' : 'var(--red)';
   }
 
+  // Level values
   entryEl.textContent    = levels.entry != null ? levels.entry.toFixed(2) : '--';
   targetEl.textContent   = levels.exit_target != null ? levels.exit_target.toFixed(2) : '--';
   stoplossEl.textContent = levels.stoploss != null ? levels.stoploss.toFixed(2) : '--';
   rrEl.textContent       = levels.risk_reward_ratio != null ? `1:${levels.risk_reward_ratio.toFixed(2)}` : '--';
-
   if (zoneEl) zoneEl.textContent = levels.zone_description || '--';
+
   if (noteEl) {
     if (levels.action === 'WAIT') {
       noteEl.textContent = `⚠️ WAIT: ${levels.wait_reason || 'Low quality signal'}`;
@@ -193,6 +231,9 @@ function updateLevelsCard(levels) {
       noteEl.style.color = '#22c55e';
     }
   }
+
+  lastLevels = levels;
+  lastLevelGeneratedTime = Date.now();
 }
 
 // ══════════════════════════════════════════════════════════════════
@@ -232,8 +273,7 @@ function connectStream(symbol) {
       const ltp = Number(msg.ltp);
       if (!Number.isFinite(ltp)) return;
 
-      // ALWAYS update header price (before any chart guard)
-      if (lastPriceEl) lastPriceEl.textContent = ltp.toFixed(2);
+      // Update header time
       if (lastUpdatedEl) lastUpdatedEl.textContent = new Date().toLocaleTimeString('en-IN', {
         hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true, timeZone: 'Asia/Kolkata'
       });
@@ -264,7 +304,6 @@ function connectStream(symbol) {
         try {
           candleSeries.update(nc);
           lastCandle = nc;
-          chart.timeScale().scrollToRealTime();
         } catch (e) { console.error('[CHART] new candle fail:', e, nc); }
       } else {
         // Update current candle
@@ -333,10 +372,9 @@ async function loadData(symbol) {
 
     // Reset chart data
     safeSetData(candleSeries, candles);
-    if (chart) chart.timeScale().fitContent();
+    _scrollToToday(candles);
 
     lastCandle = candles[candles.length - 1];
-    if (lastPriceEl) lastPriceEl.textContent = lastCandle.close.toFixed(2);
     if (lastUpdatedEl) lastUpdatedEl.textContent = new Date().toLocaleTimeString('en-IN', {
       hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true, timeZone: 'Asia/Kolkata'
     });
@@ -367,7 +405,7 @@ async function fetchAndApplyLevels(symbol) {
       if (lv.position_status === 'HOLD') {
         setStatus(`HOLD – ${lv.hold_reason || 'unchanged'}`);
       } else {
-        setStatus(`✓ ${lv.direction} signal – Entry: ${lv.entry.toFixed(2)}`);
+        setStatus(`✓ ${lv.direction === 'BUY' ? 'CALL' : 'PUT'} signal – Entry: ${lv.entry.toFixed(2)}`);
       }
     }
     // Refresh history on new level
@@ -487,6 +525,7 @@ async function loadHistory(symbol) {
     list.innerHTML = signals.map(s => {
       const dir    = s.direction || '--';
       const isBuy  = dir === 'BUY';
+      const dirLabel = isBuy ? 'CALL' : 'PUT';
       const entry  = s.entry_price != null ? Number(s.entry_price).toFixed(2) : '--';
       const target = s.target_price != null ? Number(s.target_price).toFixed(2) : '--';
       const sl     = s.sl_price != null ? Number(s.sl_price).toFixed(2) : '--';
@@ -509,7 +548,7 @@ async function loadHistory(symbol) {
              data-target="${s.target_price}"
              data-sl="${s.sl_price}">
           <div class="history-item-top">
-            <span class="history-dir ${isBuy ? 'buy' : 'sell'}">${dir}</span>
+            <span class="history-dir ${isBuy ? 'buy' : 'sell'}">${dirLabel}</span>
             <span class="history-time">${time}</span>
           </div>
           <div class="history-levels">
@@ -552,8 +591,8 @@ async function loadHistory(symbol) {
         if (candleSeries && isChartReady && [eVal, tVal, sVal].every(Number.isFinite)) {
           clearPriceLines();
           const isBuy = dir === 'BUY';
-          priceLines.push(candleSeries.createPriceLine({ price: eVal, color: isBuy ? '#22c55e' : '#ef4444', lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: isBuy ? 'Buy' : 'Sell' }));
-          priceLines.push(candleSeries.createPriceLine({ price: tVal, color: '#a855f7', lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: isBuy ? 'Long TP' : 'Short TP' }));
+          priceLines.push(candleSeries.createPriceLine({ price: eVal, color: isBuy ? '#22c55e' : '#ef4444', lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: isBuy ? 'Call' : 'Put' }));
+          priceLines.push(candleSeries.createPriceLine({ price: tVal, color: '#a855f7', lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: isBuy ? 'Call TP' : 'Put TP' }));
           priceLines.push(candleSeries.createPriceLine({ price: sVal, color: '#6b7280', lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: 'SL' }));
         }
       });
@@ -577,7 +616,6 @@ function activateTab(tabName, skipStorage) {
   if (!skipStorage) sessionStorage.setItem('activeTab', tabName);
 
   if (tabName === 'history') loadHistory(activeSymbol);
-  if (tabName === 'stats')   loadStats();
   if (tabName === 'options') {
     loadExpiries(activeSymbol);
     loadPositions();
@@ -598,72 +636,102 @@ async function loadStats() {
   try {
     const res = await fetch('/api/stats');
     const data = await res.json();
-    if (data.error) {
-      document.getElementById('statsNote').textContent = data.error;
-      return;
-    }
+    if (data.error) return;
     const t = data.today || {};
     const o = data.overall || {};
+    const p = data.performance || {};
 
-    // Today
-    document.getElementById('todayTrades').textContent = t.closed_trades || 0;
-    document.getElementById('todayWins').textContent = t.wins || 0;
-    document.getElementById('todayLosses').textContent = t.losses || 0;
-    document.getElementById('todayWinRate').textContent = `${t.win_rate || 0}%`;
+    // Helper to set text
+    const _s = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+    // Helper to set text + color
+    const _c = (id, val, color) => { const el = document.getElementById(id); if (el) { el.textContent = val; el.style.color = color; } };
+
+    // ── Today ──
+    _s('todayTrades', t.closed_trades || 0);
+    _s('todayWins', t.wins || 0);
+    _s('todayLosses', t.losses || 0);
+    _s('todayWinRate', `${t.win_rate || 0}%`);
     const tPnl = t.realized_pnl || 0;
-    const todayPnlEl = document.getElementById('todayPnl');
-    todayPnlEl.textContent = `${tPnl >= 0 ? '+' : ''}₹${tPnl.toFixed(2)}`;
-    todayPnlEl.style.color = tPnl >= 0 ? 'var(--green)' : 'var(--red)';
+    _c('todayPnl', `${tPnl >= 0 ? '+' : ''}₹${tPnl.toFixed(2)}`, tPnl >= 0 ? 'var(--green)' : 'var(--red)');
     const tOpen = t.unrealized_pnl || 0;
-    const todayOpenEl = document.getElementById('todayOpen');
-    todayOpenEl.textContent = `${tOpen >= 0 ? '+' : ''}₹${tOpen.toFixed(2)}`;
-    todayOpenEl.style.color = tOpen >= 0 ? 'var(--green)' : 'var(--red)';
+    _c('todayOpen', `${tOpen >= 0 ? '+' : ''}₹${tOpen.toFixed(2)}`, tOpen >= 0 ? 'var(--green)' : 'var(--red)');
+    const tBest = t.best_trade || 0;
+    _c('todayBest', `₹${tBest.toFixed(2)}`, tBest > 0 ? 'var(--green)' : 'var(--muted)');
+    const tWorst = t.worst_trade || 0;
+    _c('todayWorst', `₹${tWorst.toFixed(2)}`, tWorst < 0 ? 'var(--red)' : 'var(--muted)');
 
-    // Overall
-    document.getElementById('overallTrades').textContent = o.closed_trades || 0;
-    document.getElementById('overallWins').textContent = o.wins || 0;
-    document.getElementById('overallLosses').textContent = o.losses || 0;
-    document.getElementById('overallWinRate').textContent = `${o.win_rate || 0}%`;
+    // ── Overall ──
+    _s('overallTrades', o.closed_trades || 0);
+    _s('overallWins', o.wins || 0);
+    _s('overallLosses', o.losses || 0);
+    _s('overallWinRate', `${o.win_rate || 0}%`);
     const oPnl = o.realized_pnl || 0;
-    const overallPnlEl = document.getElementById('overallPnl');
-    overallPnlEl.textContent = `${oPnl >= 0 ? '+' : ''}₹${oPnl.toFixed(2)}`;
-    overallPnlEl.style.color = oPnl >= 0 ? 'var(--green)' : 'var(--red)';
-    const bestEl = document.getElementById('overallBest');
-    bestEl.textContent = `₹${(o.best_trade || 0).toFixed(2)}`;
-    bestEl.style.color = (o.best_trade || 0) >= 0 ? 'var(--green)' : 'var(--muted)';
+    _c('overallPnl', `${oPnl >= 0 ? '+' : ''}₹${oPnl.toFixed(2)}`, oPnl >= 0 ? 'var(--green)' : 'var(--red)');
+    const oBest = o.best_trade || 0;
+    _c('overallBest', `₹${oBest.toFixed(2)}`, oBest > 0 ? 'var(--green)' : 'var(--muted)');
+    const oWorst = o.worst_trade || 0;
+    _c('overallWorst', `₹${oWorst.toFixed(2)}`, oWorst < 0 ? 'var(--red)' : 'var(--muted)');
+    _s('overallAvgDur', `${(o.avg_duration_mins || 0).toFixed(1)}m`);
 
-    // Recent trades list
+    // ── Performance ──
+    const pAvgWin = p.avg_win || 0;
+    _c('perfAvgWin', `₹${pAvgWin.toFixed(2)}`, pAvgWin > 0 ? 'var(--green)' : 'var(--muted)');
+    const pAvgLoss = p.avg_loss || 0;
+    _c('perfAvgLoss', `₹${pAvgLoss.toFixed(2)}`, pAvgLoss > 0 ? 'var(--red)' : 'var(--muted)');
+    _s('perfFactor', p.profit_factor || '0');
+    const pExp = p.expectancy || 0;
+    _c('perfExpectancy', `₹${pExp.toFixed(2)}`, pExp >= 0 ? 'var(--green)' : 'var(--red)');
+    _s('perfCeTrades', p.ce_trades || 0);
+    _s('perfPeTrades', p.pe_trades || 0);
+    const pDD = p.max_drawdown || 0;
+    _c('perfMaxDD', `₹${pDD.toFixed(2)}`, pDD > 0 ? 'var(--red)' : 'var(--muted)');
+    _s('perfStreak', p.max_win_streak || 0);
+
+    // ── Recent Trades Table ──
     const recent = data.recent_trades || [];
-    const listEl = document.getElementById('recentTradesList');
+    const tbody = document.getElementById('recentTradesBody');
+    if (!tbody) return;
     if (!recent.length) {
-      listEl.innerHTML = '<div class="positions-empty">No trades yet</div>';
+      tbody.innerHTML = '<tr><td colspan="10" class="oc-empty">No trades yet</td></tr>';
     } else {
-      listEl.innerHTML = recent.map(r => {
+      tbody.innerHTML = recent.map((r, i) => {
         const pnl = r.pnl || 0;
-        const pnlClass = pnl >= 0 ? 'profit' : 'loss';
+        const pnlClass = pnl >= 0 ? 'pnl-pos' : 'pnl-neg';
         const pnlSign = pnl >= 0 ? '+' : '';
         const lot = r.lot_size || 1;
         const time = r.exit_time || r.entry_time || '';
-        const timeShort = time ? time.split(' ')[1] || time : '';
-        return `<div class="recent-trade-row">
-          <span class="pos-type ${r.option_type.toLowerCase()}">${r.option_type} ${r.strike}</span>
-          <span>${r.entry_ltp?.toFixed(2) || '--'}</span>
-          <span>${r.exit_ltp?.toFixed(2) || '--'}</span>
-          <span>x${lot}</span>
-          <span class="pos-pnl ${pnlClass}">${pnlSign}₹${pnl.toFixed(2)}</span>
-          <span class="recent-time">${timeShort}</span>
-        </div>`;
+        const timeShort = time ? time.split(' ')[1]?.substring(0, 5) || time.substring(11, 16) || '' : '';
+        const dur = r.duration_mins != null ? `${r.duration_mins}m` : '--';
+        return `<tr>
+          <td>${i + 1}</td>
+          <td>${r.symbol || activeSymbol}</td>
+          <td>${r.option_type}</td>
+          <td>${r.strike}</td>
+          <td>${r.entry_ltp?.toFixed(2) || '--'}</td>
+          <td>${r.exit_ltp?.toFixed(2) || '--'}</td>
+          <td>x${lot}</td>
+          <td class="${pnlClass}">${pnlSign}₹${pnl.toFixed(2)}</td>
+          <td>${dur}</td>
+          <td>${timeShort}</td>
+        </tr>`;
       }).join('');
     }
-
-    document.getElementById('statsNote').textContent = `${t.open_trades || 0} open | Updated ${new Date().toLocaleTimeString('en-IN', {hour:'2-digit',minute:'2-digit',hour12:true,timeZone:'Asia/Kolkata'})}`;
   } catch (e) {
     console.error('Stats fail:', e);
-    document.getElementById('statsNote').textContent = 'Failed to load';
   }
 }
 
 document.getElementById('refreshStats')?.addEventListener('click', loadStats);
+
+// Qty +/- buttons
+document.getElementById('qtyMinus')?.addEventListener('click', () => {
+  const v = parseInt(qtyInput?.value) || 1;
+  if (v > 1 && qtyInput) qtyInput.value = v - 1;
+});
+document.getElementById('qtyPlus')?.addEventListener('click', () => {
+  const v = parseInt(qtyInput?.value) || 1;
+  if (qtyInput) qtyInput.value = v + 1;
+});
 
 // ══════════════════════════════════════════════════════════════════
 // OUTCOME TOAST
@@ -696,21 +764,22 @@ waitForLibrary(async () => {
   });
 
   initChart();
-  // CRITICAL: await loadData so lastCandle is set BEFORE WS starts
   await loadData(activeSymbol);
   connectStream(activeSymbol);
   startAutoRefresh();
 
-  // Restore levels from server cache (if previously generated)
   await restoreCachedLevels(activeSymbol);
 
   loadStats();
   loadHistory(activeSymbol);
+  loadPositions();  // Always load positions on startup
 
-  // Restore last active tab
+  // Restore last active tab (default to options since levels/stats tabs removed)
   const savedTab = sessionStorage.getItem('activeTab');
-  if (savedTab && savedTab !== 'levels') {
+  if (savedTab && ['options', 'history'].includes(savedTab)) {
     activateTab(savedTab);
+  } else {
+    activateTab('options');
   }
 });
 
@@ -885,6 +954,68 @@ function renderOptionChain(data) {
   } else if (wrap) {
     wrap.scrollTop = prevScroll;
   }
+
+  // Update option strength in levels bar
+  updateOptionStrength(data);
+}
+
+function updateOptionStrength(data) {
+  const strikes = data.strikes || [];
+  const spotPrice = data.spot_price || 0;
+  if (!strikes.length || !spotPrice) return;
+
+  // Find ATM index
+  let atmIdx = 0;
+  let minDiff = Infinity;
+  strikes.forEach((s, i) => {
+    const diff = Math.abs(s.strike - spotPrice);
+    if (diff < minDiff) { minDiff = diff; atmIdx = i; }
+  });
+
+  // Near-ATM strikes (±5 from ATM)
+  const from = Math.max(0, atmIdx - 5);
+  const to = Math.min(strikes.length, atmIdx + 6);
+  const near = strikes.slice(from, to);
+
+  let ceOi = 0, peOi = 0, ceOiChg = 0, peOiChg = 0;
+  let ceVol = 0, peVol = 0, ceIvSum = 0, peIvSum = 0, ivCount = 0;
+  near.forEach(s => {
+    ceOi += (s.ce_oi || 0);
+    peOi += (s.pe_oi || 0);
+    ceOiChg += (s.ce_oi_change || 0);
+    peOiChg += (s.pe_oi_change || 0);
+    ceVol += (s.ce_volume || 0);
+    peVol += (s.pe_volume || 0);
+    if (s.ce_iv) { ceIvSum += s.ce_iv; ivCount++; }
+    if (s.pe_iv) { peIvSum += s.pe_iv; }
+  });
+
+  // PCR = PE OI / CE OI
+  const pcr = ceOi > 0 ? (peOi / ceOi).toFixed(2) : '--';
+  const pcrVal = ceOi > 0 ? peOi / ceOi : 0;
+
+  // IV Skew = avg PE IV - avg CE IV
+  const avgCeIv = ivCount > 0 ? ceIvSum / ivCount : 0;
+  const avgPeIv = ivCount > 0 ? peIvSum / ivCount : 0;
+  const ivSkew = (avgPeIv - avgCeIv).toFixed(1);
+
+  // Flow: who is more active (volume + OI change)
+  const ceFlow = ceVol + Math.max(ceOiChg, 0);
+  const peFlow = peVol + Math.max(peOiChg, 0);
+  const flowBias = ceFlow > peFlow ? 'CALL' : 'PUT';
+
+  // Update DOM — colors indicate market bias:
+  // PCR ≥1 = bullish (puts provide support) | <1 = bearish (calls resist)
+  // CE OI = resistance overhead (bearish) → RED | PE OI = support below (bullish) → GREEN
+  // Dominant side gets bright color, weaker side gets dimmed
+  const _oi = (id, val, color) => { const el = document.getElementById(id); if (el) { el.textContent = val; if (color) el.style.color = color; } };
+  const pcrColor = pcrVal >= 1.3 ? '#22c55e' : pcrVal >= 1 ? 'var(--green)' : pcrVal >= 0.7 ? '#f59e0b' : 'var(--red)';
+  _oi('optPCR', pcr, pcrColor);
+  const ceDominant = ceOi > peOi;
+  _oi('optCeOI', formatOI(ceOi), ceDominant ? 'var(--red)' : 'rgba(239,68,68,0.4)');
+  _oi('optPeOI', formatOI(peOi), !ceDominant ? 'var(--green)' : 'rgba(34,197,94,0.4)');
+  _oi('optIVSkew', `${ivSkew}%`, parseFloat(ivSkew) > 0 ? 'var(--red)' : 'var(--green)');
+  _oi('optFlow', flowBias, flowBias === 'CALL' ? 'var(--green)' : 'var(--red)');
 }
 
 function formatOI(val) {
@@ -904,8 +1035,10 @@ function strengthColor(score) {
 }
 
 // ── Enter / Exit Position ──
-async function enterPosition(optionType, strike, ltp, securityId, lotSize) {
+async function enterPosition(optionType, strike, ltp, securityId, lotSizePerLot) {
   try {
+    const qty = parseInt(qtyInput?.value) || 1;
+    const totalLots = (lotSizePerLot || 1) * qty;
     const res = await fetch('/api/enter-position', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -915,43 +1048,155 @@ async function enterPosition(optionType, strike, ltp, securityId, lotSize) {
         strike: strike,
         entry_ltp: ltp,
         security_id: securityId,
-        lot_size: lotSize || 1
+        lot_size: totalLots,
+        num_lots: qty
       })
     });
     if (!res.ok) throw new Error(res.status);
     const data = await res.json();
-    const cost = (ltp * (lotSize || 1)).toFixed(2);
-    showOutcomeToast('ENTRY', `${optionType} ${strike} x${lotSize || 1} | ₹${cost}`, ltp);
+    showOutcomeToast('ENTRY', `${optionType} ${strike} x${qty} lot${qty>1?'s':''} | ₹${(ltp * totalLots).toFixed(2)}`, ltp);
     loadPositions();
-    // Re-render option chain to show EXIT button
     if (ocData) renderOptionChain(ocData);
   } catch (e) {
     console.error('enterPosition fail:', e);
   }
 }
 
+async function addToPosition(posId) {
+  const pos = activePositions[posId];
+  if (!pos) return;
+  try {
+    const qty = parseInt(qtyInput?.value) || 1;
+    const res = await fetch('/api/add-to-position', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ position_id: posId, add_qty: qty })
+    });
+    if (!res.ok) throw new Error(res.status);
+    const data = await res.json();
+    showOutcomeToast('ADD', `${pos.option_type} ${pos.strike} +${qty} lot${qty>1?'s':''} | Avg ₹${data.entry_ltp}`, data.current_ltp);
+    loadPositions();
+    if (ocData) renderOptionChain(ocData);
+  } catch (e) {
+    console.error('addToPosition fail:', e);
+  }
+}
+
 async function exitPosition(posId) {
   try {
-    // Send client-side live LTP for accurate exit price
-    const liveLtp = activePositions[posId]?.current_ltp || null;
+    const pos = activePositions[posId];
+    if (!pos) return;
+    const liveLtp = pos.current_ltp || null;
+    const qty = parseInt(qtyInput?.value) || 1;
+    const totalLots = pos.num_lots || 1;
+    // exit_qty: 0 = exit all, else partial
+    const exitQty = qty >= totalLots ? 0 : qty;
     const res = await fetch('/api/exit-position', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ position_id: posId, exit_ltp: liveLtp })
+      body: JSON.stringify({ position_id: posId, exit_ltp: liveLtp, exit_qty: exitQty })
     });
     if (!res.ok) throw new Error(res.status);
     const data = await res.json();
     const pnl = data.pnl || 0;
     const pnlSign = pnl >= 0 ? '+' : '';
-    showOutcomeToast(
-      pnl >= 0 ? 'PROFIT' : 'LOSS',
-      `P&L: ${pnlSign}${pnl.toFixed(2)}`,
-      data.exit_price || 0
-    );
+    if (data.partial) {
+      showOutcomeToast('PARTIAL', `Exited ${data.exited_lots} lot${data.exited_lots>1?'s':''} | Booked: ${pnlSign}₹${pnl.toFixed(2)} | ${data.num_lots} left`, data.exit_price || 0);
+    } else {
+      showOutcomeToast(
+        pnl >= 0 ? 'PROFIT' : 'LOSS',
+        `Exited ALL | P&L: ${pnlSign}₹${pnl.toFixed(2)}`,
+        data.exit_price || 0
+      );
+    }
     loadPositions();
     if (ocData) renderOptionChain(ocData);
   } catch (e) {
     console.error('exitPosition fail:', e);
+  }
+}
+
+// ── Per-position lot controls ──
+function posLotAdj(posId, delta) {
+  const el = document.getElementById(`posLot_${posId}`);
+  if (!el) return;
+  let v = parseInt(el.textContent) || 1;
+  v = Math.max(1, v + delta);
+  const pos = activePositions[posId];
+  if (pos) v = Math.min(v, pos.num_lots || 1);
+  el.textContent = v;
+}
+
+async function posBuy(posId) {
+  const el = document.getElementById(`posLot_${posId}`);
+  const qty = el ? parseInt(el.textContent) || 1 : 1;
+  const pos = activePositions[posId];
+  if (!pos) return;
+  try {
+    const res = await fetch('/api/add-to-position', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ position_id: posId, add_qty: qty })
+    });
+    if (!res.ok) throw new Error(res.status);
+    const data = await res.json();
+    showOutcomeToast('ADD', `${pos.option_type} ${pos.strike} +${qty} lot${qty>1?'s':''} | Avg ₹${data.entry_ltp}`, data.current_ltp);
+    loadPositions();
+    if (ocData) renderOptionChain(ocData);
+  } catch (e) {
+    console.error('posBuy fail:', e);
+  }
+}
+
+async function posExit(posId) {
+  const el = document.getElementById(`posLot_${posId}`);
+  const qty = el ? parseInt(el.textContent) || 1 : 1;
+  const pos = activePositions[posId];
+  if (!pos) return;
+  const liveLtp = pos.current_ltp || null;
+  const totalLots = pos.num_lots || 1;
+  const exitQty = qty >= totalLots ? 0 : qty;
+  try {
+    const res = await fetch('/api/exit-position', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ position_id: posId, exit_ltp: liveLtp, exit_qty: exitQty })
+    });
+    if (!res.ok) throw new Error(res.status);
+    const data = await res.json();
+    const pnl = data.pnl || 0;
+    const pnlSign = pnl >= 0 ? '+' : '';
+    if (data.partial) {
+      showOutcomeToast('PARTIAL', `Exited ${data.exited_lots} lot${data.exited_lots>1?'s':''} | Booked: ${pnlSign}₹${pnl.toFixed(2)} | ${data.num_lots} left`, data.exit_price || 0);
+    } else {
+      showOutcomeToast(pnl >= 0 ? 'PROFIT' : 'LOSS', `Exited ALL | P&L: ${pnlSign}₹${pnl.toFixed(2)}`, data.exit_price || 0);
+    }
+    loadPositions();
+    if (ocData) renderOptionChain(ocData);
+  } catch (e) {
+    console.error('posExit fail:', e);
+  }
+}
+
+async function posExitAll(posId) {
+  const pos = activePositions[posId];
+  if (!pos) return;
+  const liveLtp = pos.current_ltp || null;
+  try {
+    const res = await fetch('/api/exit-position', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ position_id: posId, exit_ltp: liveLtp, exit_qty: 0 })
+    });
+    if (!res.ok) throw new Error(res.status);
+    const data = await res.json();
+    const pnl = data.pnl || 0;
+    const pnlSign = pnl >= 0 ? '+' : '';
+    showOutcomeToast(pnl >= 0 ? 'PROFIT' : 'LOSS', `Exited ALL | P&L: ${pnlSign}₹${pnl.toFixed(2)}`, data.exit_price || 0);
+    loadPositions();
+    if (ocData) renderOptionChain(ocData);
+  } catch (e) {
+    console.error('posExitAll fail:', e);
   }
 }
 
@@ -978,18 +1223,29 @@ async function loadPositions() {
     let totalPnl = 0;
     positionsList.innerHTML = positions.map(p => {
       const lot = p.lot_size || 1;
+      const lots = p.num_lots || 1;
       const pnl = p.pnl || 0;
       totalPnl += pnl;
       const pnlClass = pnl >= 0 ? 'profit' : 'loss';
       const pnlSign = pnl >= 0 ? '+' : '';
       const curLtp = p.current_ltp || p.entry_ltp;
-      return `<div class="pos-row">
-        <span class="pos-type ${p.option_type.toLowerCase()}">${p.option_type} ${p.strike}</span>
-        <span>${p.entry_ltp.toFixed(2)}</span>
-        <span>${curLtp.toFixed(2)}</span>
-        <span title="Qty: ${lot}">x${lot}</span>
-        <span class="pos-pnl ${pnlClass}">${pnlSign}₹${pnl.toFixed(2)}</span>
-        <button class="pos-exit-btn" onclick="exitPosition(${p.id})">EXIT</button>
+      return `<div class="pos-row" data-posid="${p.id}">
+        <div class="pos-info-line">
+          <span class="pos-type ${p.option_type.toLowerCase()}">${p.option_type} ${p.strike} x${lots}</span>
+          <span>${p.entry_ltp.toFixed(2)}</span>
+          <span>${curLtp.toFixed(2)}</span>
+          <span class="pos-pnl ${pnlClass}">${pnlSign}₹${pnl.toFixed(2)}</span>
+        </div>
+        <div class="pos-controls-line">
+          <div class="pos-lot-ctrl">
+            <button class="pos-lot-btn" onclick="posLotAdj(${p.id},-1)">−</button>
+            <span class="pos-lot-val" id="posLot_${p.id}">1</span>
+            <button class="pos-lot-btn" onclick="posLotAdj(${p.id},1)">+</button>
+          </div>
+          <button class="pos-buy-btn" onclick="posBuy(${p.id})">BUY</button>
+          <button class="pos-exit-btn" onclick="posExit(${p.id})">EXIT</button>
+          <button class="pos-exitall-btn" onclick="posExitAll(${p.id})">EXIT ALL</button>
+        </div>
       </div>`;
     }).join('');
 
@@ -1083,6 +1339,8 @@ function _schedulePositionRefresh() {
 
 function _renderPositionsFromCache() {
   const positions = Object.values(activePositions).filter(p => p.status === 'OPEN');
+  // Sort by id ascending (entry order)
+  positions.sort((a, b) => a.id - b.id);
   posCountBadge.textContent = positions.length;
 
   if (!positions.length) {
@@ -1094,18 +1352,32 @@ function _renderPositionsFromCache() {
   let totalPnl = 0;
   positionsList.innerHTML = positions.map(p => {
     const lot = p.lot_size || 1;
+    const lots = p.num_lots || 1;
     const pnl = p.pnl || 0;
     totalPnl += pnl;
     const pnlClass = pnl >= 0 ? 'profit' : 'loss';
     const pnlSign = pnl >= 0 ? '+' : '';
     const curLtp = p.current_ltp || p.entry_ltp;
-    return `<div class="pos-row">
-      <span class="pos-type ${p.option_type.toLowerCase()}">${p.option_type} ${p.strike}</span>
-      <span>${p.entry_ltp.toFixed(2)}</span>
-      <span>${curLtp.toFixed(2)}</span>
-      <span title="Qty: ${lot}">x${lot}</span>
-      <span class="pos-pnl ${pnlClass}">${pnlSign}₹${pnl.toFixed(2)}</span>
-      <button class="pos-exit-btn" onclick="exitPosition(${p.id})">EXIT</button>
+    // Preserve existing per-position lot qty if already set
+    const existingEl = document.getElementById(`posLot_${p.id}`);
+    const lotQty = existingEl ? parseInt(existingEl.textContent) || 1 : 1;
+    return `<div class="pos-row" data-posid="${p.id}">
+      <div class="pos-info-line">
+        <span class="pos-type ${p.option_type.toLowerCase()}">${p.option_type} ${p.strike} x${lots}</span>
+        <span>${p.entry_ltp.toFixed(2)}</span>
+        <span>${curLtp.toFixed(2)}</span>
+        <span class="pos-pnl ${pnlClass}">${pnlSign}₹${pnl.toFixed(2)}</span>
+      </div>
+      <div class="pos-controls-line">
+        <div class="pos-lot-ctrl">
+          <button class="pos-lot-btn" onclick="posLotAdj(${p.id},-1)">−</button>
+          <span class="pos-lot-val" id="posLot_${p.id}">${lotQty}</span>
+          <button class="pos-lot-btn" onclick="posLotAdj(${p.id},1)">+</button>
+        </div>
+        <button class="pos-buy-btn" onclick="posBuy(${p.id})">BUY</button>
+        <button class="pos-exit-btn" onclick="posExit(${p.id})">EXIT</button>
+        <button class="pos-exitall-btn" onclick="posExitAll(${p.id})">EXIT ALL</button>
+      </div>
     </div>`;
   }).join('');
 
@@ -1114,14 +1386,24 @@ function _renderPositionsFromCache() {
   totalPosPnlEl.className = `positions-total-val ${totalPnl >= 0 ? 'profit' : 'loss'}`;
 }
 
-// Auto-refresh option chain & positions every 30s (fallback, WS handles real-time)
+// Always poll positions every 5s so P&L stays fresh (DB is synced by backend every 5s)
+setInterval(() => { loadPositions(); }, 5000);
+
+// Auto-refresh option chain every 30s when options tab is active
 setInterval(() => {
   const optTab = document.querySelector('.sidebar-tab[data-tab="options"]');
   if (optTab && optTab.classList.contains('active')) {
-    loadPositions();
     const exp = ocExpirySelect?.value;
     if (exp && /^\d{4}-\d{2}-\d{2}$/.test(exp)) {
       loadOptionChain(activeSymbol, exp);
     }
   }
 }, 30000);
+
+// Keep option stream connected whenever there are open positions (for live LTP ticks)
+setInterval(() => {
+  const hasOpenPositions = Object.values(activePositions).some(p => p.status === 'OPEN');
+  if (hasOpenPositions && (!ocWs || ocWs.readyState !== WebSocket.OPEN)) {
+    connectOptionStream();
+  }
+}, 10000);
