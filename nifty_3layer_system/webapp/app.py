@@ -488,14 +488,20 @@ def stats():
         """, (today_ist,))
         today = dict(cur.fetchone())
 
-        # Today's open positions
+        # Today's open positions — use live OPTION_LTP_CACHE for freshest prices
         cur.execute("""
-            SELECT COUNT(*) as open_count,
-                   COALESCE(SUM((COALESCE(current_ltp, entry_ltp) - entry_ltp) * COALESCE(lot_size, 1)), 0) as open_pnl
+            SELECT id, security_id, entry_ltp, current_ltp, lot_size
             FROM option_positions
             WHERE status = 'OPEN' AND date(entry_time) = ?
         """, (today_ist,))
-        today_open = dict(cur.fetchone())
+        today_open_rows = [dict(r) for r in cur.fetchall()]
+        today_open_pnl = 0.0
+        for row in today_open_rows:
+            lot = row["lot_size"] or 1
+            live = OPTION_LTP_CACHE.get(str(row["security_id"]))
+            ltp = live if live is not None else (row.get("current_ltp") or row["entry_ltp"])
+            today_open_pnl += (ltp - row["entry_ltp"]) * lot
+        today_open = {"open_count": len(today_open_rows), "open_pnl": round(today_open_pnl, 2)}
 
         # ── Overall (all time) ──
         cur.execute("""
@@ -510,14 +516,20 @@ def stats():
         """)
         overall = dict(cur.fetchone())
 
-        # Overall open positions
+        # Overall open positions — use live OPTION_LTP_CACHE for freshest prices
         cur.execute("""
-            SELECT COUNT(*) as open_count,
-                   COALESCE(SUM((COALESCE(current_ltp, entry_ltp) - entry_ltp) * COALESCE(lot_size, 1)), 0) as open_pnl
+            SELECT id, security_id, entry_ltp, current_ltp, lot_size
             FROM option_positions
             WHERE status = 'OPEN'
         """)
-        overall_open = dict(cur.fetchone())
+        overall_open_rows = [dict(r) for r in cur.fetchall()]
+        overall_open_pnl = 0.0
+        for row in overall_open_rows:
+            lot = row["lot_size"] or 1
+            live = OPTION_LTP_CACHE.get(str(row["security_id"]))
+            ltp = live if live is not None else (row.get("current_ltp") or row["entry_ltp"])
+            overall_open_pnl += (ltp - row["entry_ltp"]) * lot
+        overall_open = {"open_count": len(overall_open_rows), "open_pnl": round(overall_open_pnl, 2)}
 
         # ── Performance Metrics ──
         cur.execute("""

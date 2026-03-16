@@ -783,8 +783,8 @@ waitForLibrary(async () => {
   }
 });
 
-// Periodic stats refresh
-setInterval(loadStats, 5 * 60 * 1000);
+// Periodic stats refresh (30s for structural changes; unrealized P&L is live-pushed from WS)
+setInterval(loadStats, 30 * 1000);
 
 // ══════════════════════════════════════════════════════════════════
 // OPTION CHAIN TAB
@@ -1415,6 +1415,23 @@ function _renderPositionsFromCache() {
   totalPnlRow.style.display = 'flex';
   totalPosPnlEl.textContent = `${totalPnl >= 0 ? '+' : ''}₹${totalPnl.toFixed(2)}`;
   totalPosPnlEl.className = `positions-total-val ${totalPnl >= 0 ? 'profit' : 'loss'}`;
+
+  // ── Live-push unrealized P&L to stats display (Today + Overall) ──
+  const todayStr = new Date().toISOString().slice(0, 10);
+  let todayUnreal = 0, overallUnreal = 0;
+  for (const pos of positions) {
+    const pnl = pos.pnl || 0;
+    overallUnreal += pnl;
+    // Check if entry_time is today (IST date string starts with YYYY-MM-DD)
+    if (pos.entry_time && pos.entry_time.slice(0, 10) === todayStr) {
+      todayUnreal += pnl;
+    }
+  }
+  const todayOpenEl = document.getElementById('todayOpen');
+  if (todayOpenEl) {
+    todayOpenEl.textContent = `${todayUnreal >= 0 ? '+' : ''}₹${todayUnreal.toFixed(2)}`;
+    todayOpenEl.style.color = todayUnreal >= 0 ? 'var(--green)' : 'var(--red)';
+  }
 }
 
 // Poll positions every 10s for structural changes (new/closed positions, lot changes)
