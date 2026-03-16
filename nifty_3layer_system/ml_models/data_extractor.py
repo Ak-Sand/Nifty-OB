@@ -54,69 +54,135 @@ class DataExtractor:
             logger.error(f"Failed to fetch data: {e}")
             raise
     
-    def create_labels(self, df: pd.DataFrame, horizon_minutes: int = 15, min_profit_points: float = 5.0) -> pd.DataFrame:
+    def create_labels(self, df: pd.DataFrame, horizon_minutes: int = 30, rr_ratio: float = 1.5) -> pd.DataFrame:
         """
-        Create training labels: +1 if profitable 5+ point move in next 15min, -1 if not
+        Create labels for TREND-FOLLOWING ENTRY QUALITY.
         
-        NEW APPROACH: Instead of predicting direction, predict PROFITABLE OPPORTUNITIES
-        - Filters out choppy/sideways moves
-        - Focuses on clear trending moves worth trading
-        - Improves accuracy by 5-8%
+        OLD approach (failed): Predict direction (BUY/SELL) → 50% accuracy = coin flip.
+        NEW approach: Predict whether a trend-following entry RIGHT NOW would be profitable.
+        
+        For each candle:
+        1. Determine short-term trend from EMA5 vs EMA20 (objective, no ML needed)
+        2. Simulate entry in trend direction at current close
+        3. Set target = close ± ATR*rr_ratio (in trend direction)
+        4. Set stoploss = close ∓ ATR (against trend)
+        5. Check if target hit BEFORE stoploss within horizon
+        6. Label = 1 (good entry → profitable), -1 (bad entry → would have lost)
+        
+        The ML model becomes an ENTRY TIMING predictor, not a direction predictor.
+        Direction comes from trend alignment (proven edge in markets).
         
         Args:
             df: DataFrame with OHLCV data
-            horizon_minutes: Prediction horizon (default 15min = 3 candles ahead)
-            min_profit_points: Minimum points required for profitable move (default 5)
+            horizon_minutes: How far ahead to look for target/SL hit (default 30min)
+            rr_ratio: Reward:Risk ratio for target (default 1.5 → target = 1.5x risk)
         
         Returns:
-            DataFrame with 'target' column added (1 = profitable, -1 = not profitable)
+            DataFrame with 'target' column: 1 = good entry, -1 = bad entry
         """
-        logger.info(f"Creating PROFITABLE MOVE labels ({min_profit_points}+ points in {horizon_minutes}min)...")
+        logger.info(f"Creating TREND-FOLLOWING ENTRY QUALITY labels (RR {rr_ratio}, {horizon_minutes}min horizon)...")
         
-        # Calculate future window (3 candles ahead for 15min)
-        candles_ahead = horizon_minutes // 5
+        candles_ahead = horizon_minutes // 5  # 6 candles for 30min on 5m chart
         
-        # Get future high/low/close for next N candles
-        df['future_high'] = df['high'].shift(-1).rolling(window=candles_ahead).max()
-        df['future_low'] = df['low'].shift(-1).rolling(window=candles_ahead).min()
-        df['future_close'] = df['close'].shift(-candles_ahead)
+        # Compute short-term trend direction
+        ema5 = df['close'].ewm(span=5, adjust=False).mean()
+        ema20 = df['close'].ewm(span=20, adjust=False).mean()
+        trend = np.where(ema5 > ema20, 1, -1)  # 1=uptrend, -1=downtrend
         
-        # Calculate maximum move in both directions within the window
-        df['max_upside'] = df['future_high'] - df['close']
-        df['max_downside'] = df['close'] - df['future_low']
-        
-        # Determine if there's a profitable move (5+ points in either direction)
-        # Label = 1 if profitable opportunity exists, -1 if choppy/no clear move
-        df['has_upside_move'] = df['max_upside'] >= min_profit_points
-        df['has_downside_move'] = df['max_downside'] >= min_profit_points
-        
-        # Target: 1 if profitable move exists (UP or DOWN), -1 if choppy
-        # Priority: If both directions move 5+, choose the bigger one
-        df['target'] = np.where(
-            (df['has_upside_move']) | (df['has_downside_move']),
-            np.where(df['max_upside'] > df['max_downside'], 1, -1),
-            0  # No clear move = neutral (will be filtered later)
+        # Compute ATR for risk sizing
+        tr = np.maximum(
+            df['high'] - df['low'],
+            np.maximum(
+                np.abs(df['high'] - df['close'].shift(1)),
+                np.abs(df['low'] - df['close'].shift(1))
+            )
         )
+        atr = tr.rolling(14).mean()
         
-        # Calculate actual profit potential (for analysis)
-        df['profit_potential'] = np.maximum(df['max_upside'], df['max_downside'])
+        # Pre-extract arrays for speed (avoid iloc in loop)
+        closes = df['close'].values
+        highs = df['high'].values
+        lows = df['low'].values
+        atrs = atr.values
+        n = len(df)
         
-        # Drop rows without future data (last candles_ahead rows)
-        df_labeled = df[:-candles_ahead].copy()
+        labels = np.full(n, np.nan)
         
-        # Filter out neutral/choppy moves (target = 0)
-        df_labeled = df_labeled[df_labeled['target'] != 0].copy()
+        for i in range(n - candles_ahead):
+            a = atrs[i]
+            if np.isnan(a) or a <= 0:
+                continue
+            
+            entry = closes[i]
+            t = trend[i]
+            target_dist = a * rr_ratio
+            sl_dist = a
+            
+            # Future candle data (i+1 to i+candles_ahead inclusive)
+            future_highs = highs[i+1 : i+1+candles_ahead]
+            future_lows = lows[i+1 : i+1+candles_ahead]
+            
+            if t == 1:  # Uptrend → BUY entry
+                target_price = entry + target_dist
+                sl_price = entry - sl_dist
+                
+                hit_target_mask = future_highs >= target_price
+                hit_sl_mask = future_lows <= sl_price
+                
+                hit_target = hit_target_mask.any()
+                hit_sl = hit_sl_mask.any()
+                
+                if hit_target and not hit_sl:
+                    labels[i] = 1  # Target hit, SL safe → good entry
+                elif not hit_target and not hit_sl:
+                    labels[i] = -1  # Neither hit → trade expired, bad timing
+                elif hit_target and hit_sl:
+                    # Both hit — which came first?
+                    target_idx = np.argmax(hit_target_mask)
+                    sl_idx = np.argmax(hit_sl_mask)
+                    labels[i] = 1 if target_idx <= sl_idx else -1
+                else:
+                    labels[i] = -1  # SL hit only → bad entry
+                    
+            else:  # Downtrend → SELL entry
+                target_price = entry - target_dist
+                sl_price = entry + sl_dist
+                
+                hit_target_mask = future_lows <= target_price
+                hit_sl_mask = future_highs >= sl_price
+                
+                hit_target = hit_target_mask.any()
+                hit_sl = hit_sl_mask.any()
+                
+                if hit_target and not hit_sl:
+                    labels[i] = 1
+                elif not hit_target and not hit_sl:
+                    labels[i] = -1
+                elif hit_target and hit_sl:
+                    target_idx = np.argmax(hit_target_mask)
+                    sl_idx = np.argmax(hit_sl_mask)
+                    labels[i] = 1 if target_idx <= sl_idx else -1
+                else:
+                    labels[i] = -1
+        
+        df['target'] = labels
+        df['trend_direction'] = trend
+        df['profit_potential'] = atr * rr_ratio  # Potential profit in points
+        
+        # Drop NaN labels (warmup period + tail)
+        df_labeled = df.dropna(subset=['target']).copy()
+        df_labeled['target'] = df_labeled['target'].astype(int)
         
         # Statistics
-        up_count = (df_labeled['target'] == 1).sum()
-        down_count = (df_labeled['target'] == -1).sum()
+        good = (df_labeled['target'] == 1).sum()
+        bad = (df_labeled['target'] == -1).sum()
         total = len(df_labeled)
         
-        logger.info(f"✓ Labels created: {total} samples (filtered choppy moves)")
-        logger.info(f"  PROFITABLE UP: {up_count} ({up_count/total*100:.1f}%)")
-        logger.info(f"  PROFITABLE DOWN: {down_count} ({down_count/total*100:.1f}%)")
-        logger.info(f"  Avg profit potential: {df_labeled['profit_potential'].mean():.1f} points")
-        logger.info(f"  Min profit threshold: {min_profit_points} points")
+        logger.info(f"✓ Labels created: {total} samples")
+        logger.info(f"  GOOD ENTRIES (profitable):  {good} ({good/total*100:.1f}%)")
+        logger.info(f"  BAD ENTRIES (would lose):   {bad} ({bad/total*100:.1f}%)")
+        logger.info(f"  Trend-following RR ratio: 1:{rr_ratio}")
+        logger.info(f"  ATR-based target: {rr_ratio}x ATR | SL: 1x ATR")
         
         return df_labeled
     
@@ -141,8 +207,8 @@ class DataExtractor:
         # Step 1: Fetch data
         df = self.fetch_historical_data(days=days, interval=5)
         
-        # Step 2: Create labels for 15min horizon
-        df_labeled = self.create_labels(df, horizon_minutes=15)
+        # Step 2: Create trend-following entry quality labels (30min horizon, 1.5 RR)
+        df_labeled = self.create_labels(df, horizon_minutes=30, rr_ratio=1.5)
         
         # Step 3: Save to CSV
         output_path = self.save_training_data(df_labeled)

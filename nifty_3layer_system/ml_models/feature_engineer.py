@@ -37,9 +37,20 @@ class FeatureEngineer:
         df['ema_50'] = self.ti.calculate_ema(df['close'], period=50)
         df['ema_200'] = self.ti.calculate_ema(df['close'], period=200)
         
-        # VWAP (Volume Weighted Average Price)
-        df['vwap'] = (df['close'] * df['volume']).cumsum() / df['volume'].cumsum()
+        # VWAP (Volume Weighted Average Price) — DAILY RESET
+        # Old code: cumsum across ALL data = meaningless for multi-day datasets
+        # New code: reset each trading day
+        if isinstance(df.index, pd.DatetimeIndex):
+            df['_day'] = df.index.date
+        else:
+            df['_day'] = pd.to_datetime(df.index).date
+        df['_cum_vp'] = df.groupby('_day', group_keys=False).apply(
+            lambda x: (x['close'] * x['volume']).cumsum()
+        )
+        df['_cum_v'] = df.groupby('_day')['volume'].cumsum()
+        df['vwap'] = df['_cum_vp'] / (df['_cum_v'] + 1e-10)
         df['dist_vwap'] = ((df['close'] - df['vwap']) / df['close']) * 100
+        df.drop(columns=['_day', '_cum_vp', '_cum_v'], inplace=True)
         
         # MACD
         macd_data = self.ti.calculate_macd(df['close'])
@@ -95,6 +106,43 @@ class FeatureEngineer:
 
         # Macro baseline trend regime (EMA200)
         df['trend_regime'] = np.where(df['close'] >= df['ema_200'], 1, -1)
+        
+        # ===== NEW: Momentum persistence & candle structure features =====
+        
+        # Consecutive up/down candles count
+        up_candle = (df['close'] > df['close'].shift(1)).astype(int)
+        down_candle = (df['close'] < df['close'].shift(1)).astype(int)
+        
+        # Count consecutive up candles
+        reset_up = up_candle.ne(up_candle.shift()).cumsum()
+        df['consecutive_up'] = up_candle.groupby(reset_up).cumsum()
+        # Count consecutive down candles
+        reset_dn = down_candle.ne(down_candle.shift()).cumsum()
+        df['consecutive_down'] = down_candle.groupby(reset_dn).cumsum()
+        
+        # Net consecutive direction (positive=up streak, negative=down streak)
+        df['net_streak'] = df['consecutive_up'] - df['consecutive_down']
+        
+        # Candle body/wick ratio (body strength)
+        body = (df['close'] - df['open']).abs()
+        total_range = df['high'] - df['low'] + 1e-10
+        df['body_ratio'] = body / total_range  # 1.0 = marubozu (strong), 0.0 = doji (indecision)
+        
+        # Upper/Lower wick ratios (buying/selling pressure)
+        df['upper_wick_ratio'] = (df['high'] - df[['close', 'open']].max(axis=1)) / total_range
+        df['lower_wick_ratio'] = (df[['close', 'open']].min(axis=1) - df['low']) / total_range
+        
+        # EMA slope (acceleration) — derivative of trend
+        df['ema5_slope'] = df['ema_5'].diff() / df['ema_5'].shift(1) * 1000
+        df['ema20_slope'] = df['ema_20'].diff() / df['ema_20'].shift(1) * 1000
+        
+        # Slope acceleration (2nd derivative — is momentum accelerating or decelerating?)
+        df['ema5_accel'] = df['ema5_slope'].diff()
+        
+        # Higher-timeframe trend via 15-min EMA (resample 3 candles)
+        df['ema_15m'] = df['close'].ewm(span=15, adjust=False).mean()  # ~15m EMA on 5m data
+        df['dist_ema15m'] = ((df['close'] - df['ema_15m']) / df['close']) * 100
+        df['htf_trend'] = np.where(df['ema_5'] > df['ema_15m'], 1, -1)  # Higher timeframe alignment
         
         # logger.info("✓ Price features calculated")
         return df
@@ -235,11 +283,29 @@ class FeatureEngineer:
         df['near_support'] = (df['close'] - df['support_20']) / df['close'] < 0.005
         
         # CPR (Central Pivot Range) - POWERFUL FOR INTRADAY SCALPING
-        # Uses previous day's high, low, close
-        df['pivot'] = (df['high'] + df['low'] + df['close']) / 3
-        df['cpr_tc'] = ((df['high'] + df['low']) / 2) + (df['pivot'] - (df['high'] + df['low']) / 2)
-        df['cpr_bc'] = ((df['high'] + df['low']) / 2) - (df['pivot'] - (df['high'] + df['low']) / 2)
-        df['cpr_width'] = df['cpr_tc'] - df['cpr_bc']
+        # Uses PREVIOUS DAY'S high, low, close (not current candle!)
+        if isinstance(df.index, pd.DatetimeIndex):
+            _day = df.index.date
+        else:
+            _day = pd.to_datetime(df.index).date
+        _day_s = pd.Series(_day, index=df.index)
+        
+        # Get previous day's HLC
+        prev_day_data = df.groupby(_day_s).agg({'high': 'max', 'low': 'min', 'close': 'last'})
+        prev_day_data = prev_day_data.shift(1)  # Shift to get PREVIOUS day
+        prev_day_data.columns = ['prev_high', 'prev_low', 'prev_close']
+        
+        df['_day_key'] = _day_s
+        df = df.merge(prev_day_data, left_on='_day_key', right_index=True, how='left')
+        
+        # Calculate CPR from previous day
+        df['pivot'] = (df['prev_high'] + df['prev_low'] + df['prev_close']) / 3
+        df['cpr_tc'] = ((df['prev_high'] + df['prev_low']) / 2) + (df['pivot'] - (df['prev_high'] + df['prev_low']) / 2)
+        df['cpr_bc'] = ((df['prev_high'] + df['prev_low']) / 2) - (df['pivot'] - (df['prev_high'] + df['prev_low']) / 2)
+        df['cpr_width'] = (df['cpr_tc'] - df['cpr_bc']).abs()
+        
+        # Clean up temp columns
+        df.drop(columns=['_day_key', 'prev_high', 'prev_low', 'prev_close'], inplace=True)
         
         # Distance from CPR levels
         df['dist_to_cpr_tc'] = ((df['cpr_tc'] - df['close']) / df['close']) * 100
@@ -382,6 +448,12 @@ class FeatureEngineer:
             'ema_alignment',
             'trend_regime',
             
+            # NEW: Momentum persistence & candle structure
+            'consecutive_up', 'consecutive_down', 'net_streak',
+            'body_ratio', 'upper_wick_ratio', 'lower_wick_ratio',
+            'ema5_slope', 'ema20_slope', 'ema5_accel',
+            'dist_ema15m', 'htf_trend',
+            
             # Volume features
             'volume_ratio', 'volume_change', 'pv_correlation',
             'volume_zscore', 'volume_zscore_ma5', 'volume_drift',
@@ -393,7 +465,7 @@ class FeatureEngineer:
             'volatility_5', 'volatility_20', 'volatility_ratio',
             'gk_vol', 'parkinson_vol', 'vol_of_vol',
             
-            # Market Microstructure features (NEW)
+            # Market Microstructure features
             'up_ticks_20', 'order_flow_imbalance', 'vwtd', 'spread_proxy',
             
             # Support/Resistance features (ENHANCED WITH CPR)
@@ -402,7 +474,7 @@ class FeatureEngineer:
             'cpr_width', 'dist_to_cpr_tc', 'dist_to_cpr_bc', 'dist_to_cpr_pivot',
             'above_cpr', 'below_cpr', 'inside_cpr', 'cpr_proximity',
             
-            # Gap & Open features (NEW)
+            # Gap & Open features
             'gap', 'gap_filled', 'price_from_open', 'bullish_candle',
             'open_price_position', 'dist_from_day_open',
             

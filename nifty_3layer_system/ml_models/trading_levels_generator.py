@@ -40,17 +40,16 @@ class TradingLevelsGenerator:
         ist_now = datetime.now(self.ist)
         return ist_now.strftime("%Y-%m-%d %H:%M:%S IST")
     
-    def _check_signal_quality(self, df: pd.DataFrame, direction: str, ml_confidence: float) -> Dict:
+    def _check_signal_quality(self, df: pd.DataFrame, direction: str, ml_confidence: float, entry_quality: float = 50, trend_strength: float = 0) -> Dict:
         """
         Check if signal quality is high enough to trade.
-        Returns quality score and rejection reasons.
         
         Quality checks:
-        1. ML Confidence >= 70% (not just 60%)
-        2. Trend alignment (EMA 5 > 20 > 50 for BUY, opposite for SELL)
-        3. RSI not extreme against direction (not overbought for BUY near 75+)
+        1. Trend strength >= 50% (EMA alignment)
+        2. Entry quality >= 55% (ML timing model)
+        3. RSI not extreme against direction
         4. MACD histogram confirms direction
-        5. Price position relative to VWAP
+        5. Not in choppy market
         """
         quality_score = 0
         max_score = 5
@@ -59,33 +58,21 @@ class TradingLevelsGenerator:
         # Get latest values
         close = df['close'].iloc[-1]
         
-        # === CHECK 1: ML Confidence >= 70% (stricter than 60%) ===
-        if ml_confidence >= 70:
+        # === CHECK 1: Trend Strength >=50% (EMA alignment) ===
+        if trend_strength >= 70:
             quality_score += 1
+        elif trend_strength >= 50:
+            quality_score += 0.7
         else:
-            rejection_reasons.append(f"Low ML confidence: {ml_confidence:.1f}% < 70%")
+            rejection_reasons.append(f"Weak trend: {trend_strength:.0f}% < 50%")
         
-        # === CHECK 2: EMA Trend Alignment ===
-        ema5 = df['ema_5'].iloc[-1] if 'ema_5' in df.columns else close
-        ema20 = df['ema_20'].iloc[-1] if 'ema_20' in df.columns else close
-        ema50 = df['ema_50'].iloc[-1] if 'ema_50' in df.columns else close
-        
-        if direction == 'BUY':
-            # For BUY: Price should be above EMAs or EMAs stacking up
-            if close > ema20 and ema5 > ema20:
-                quality_score += 1
-            elif close > ema50:  # At least above EMA50
-                quality_score += 0.5
-            else:
-                rejection_reasons.append(f"Bearish trend: Price {close:.2f} below EMA20 {ema20:.2f}")
-        else:  # SELL
-            # For SELL: Price should be below EMAs or EMAs stacking down
-            if close < ema20 and ema5 < ema20:
-                quality_score += 1
-            elif close < ema50:  # At least below EMA50
-                quality_score += 0.5
-            else:
-                rejection_reasons.append(f"Bullish trend: Price {close:.2f} above EMA20 {ema20:.2f}")
+        # === CHECK 2: Entry Quality >= 55% (ML timing) ===
+        if entry_quality >= 65:
+            quality_score += 1
+        elif entry_quality >= 55:
+            quality_score += 0.7
+        else:
+            rejection_reasons.append(f"Poor entry timing: {entry_quality:.0f}% < 55%")
         
         # === CHECK 3: RSI Not Extreme Against Direction ===
         rsi = df['rsi'].iloc[-1] if 'rsi' in df.columns else 50
@@ -142,7 +129,7 @@ class TradingLevelsGenerator:
         
         # Final quality assessment
         quality_pct = (quality_score / max_score) * 100
-        is_quality_signal = quality_pct >= 60  # Need at least 60% quality score
+        is_quality_signal = quality_pct >= 70  # Need at least 70% quality (was 60%)
         
         return {
             'quality_score': quality_score,
@@ -152,10 +139,10 @@ class TradingLevelsGenerator:
             'rejection_reasons': rejection_reasons,
             'checks': {
                 'ml_confidence': ml_confidence,
+                'entry_quality': entry_quality,
+                'trend_strength': trend_strength,
                 'rsi': rsi,
                 'macd_histogram': macd_hist,
-                'ema5': ema5,
-                'ema20': ema20,
                 'close': close
             }
         }
@@ -188,8 +175,34 @@ class TradingLevelsGenerator:
         # Confidence-based risk/reward - convert from 0-100 to 0-1 scale
         confidence = ml_result['confidence'] / 100  # Convert to decimal
         
+        # ========== NEUTRAL DIRECTION = WAIT (no clear trend) ==========
+        if ml_result['direction'] == 'NEUTRAL':
+            return {
+                'direction': 'NEUTRAL',
+                'action': 'WAIT',
+                'confidence': ml_result['confidence'],
+                'up_probability': ml_result['up_probability'],
+                'down_probability': ml_result['down_probability'],
+                'entry_quality': ml_result.get('entry_quality', 0),
+                'trend_strength': ml_result.get('trend_strength', 0),
+                'timestamp_ist': self.get_ist_time(),
+                'forecast_horizon': '15-30 minutes',
+                'quality_score': 0,
+                'level_zone': round((recent_high + recent_low) / 2, 2),
+                'entry': None,
+                'exit_target': None,
+                'stoploss': None,
+                'current_price': round(current_price, 2),
+                'atr': round(atr, 2),
+                'recent_20c_high': round(recent_high, 2),
+                'recent_20c_low': round(recent_low, 2),
+                'wait_reason': "No clear trend — EMAs not aligned. Waiting for trend."
+            }
+        
         # ========== QUALITY FILTER CHECK ==========
-        quality = self._check_signal_quality(df, ml_result['direction'], ml_result['confidence'])
+        entry_quality = ml_result.get('entry_quality', ml_result['confidence'])
+        trend_strength = ml_result.get('trend_strength', 50)
+        quality = self._check_signal_quality(df, ml_result['direction'], ml_result['confidence'], entry_quality, trend_strength)
         
         if not quality['is_quality_signal']:
             # Signal failed quality check - return WAIT
@@ -240,30 +253,33 @@ class TradingLevelsGenerator:
         return levels
     
     def _calculate_buy_levels(self, price, atr, high, low, confidence, ml_result) -> Dict:
-        """Calculate BUY setup levels"""
+        """Calculate BUY setup levels using actual support/resistance"""
         
         # LEVEL (Zone): Support zone for potential bounce
         level_zone = low  # Recent 20-candle low = support zone
         
-        # ENTRY: Current price + small buffer (or dip to support)
-        entry = price * (1 + self.buffer_pct / 100)
+        # ENTRY: At current price (no artificial buffer that creates false resistance)
+        entry = round(price, 2)
         
         # EXIT TARGET: Based on confidence
-        # Higher confidence = higher target
         if confidence >= 0.75:
-            target_atr = atr * 2.5  # Very confident: risk 2.5 ATR
+            target_atr = atr * 2.5
         elif confidence >= 0.65:
-            target_atr = atr * 2.0  # Confident: risk 2 ATR
+            target_atr = atr * 2.0
         else:
-            target_atr = atr * 1.5  # Less confident: risk 1.5 ATR
+            target_atr = atr * 1.5
         
         exit_price = entry + target_atr
         
-        # STOPLOSS: Below entry by ATR * multiplier (CAPPED at 20 points max)
-        calculated_sl_distance = atr * self.atr_multiplier
-        max_sl_points = 20.0  # Wider SL for realistic R:R (target 1:10-15)
-        sl_distance = min(calculated_sl_distance, max_sl_points)
-        sl_price = entry - sl_distance
+        # STOPLOSS: Below recent support (not arbitrary ATR distance)
+        # Use the lower of: ATR-based SL or distance to support zone
+        atr_sl = entry - (atr * self.atr_multiplier)
+        support_sl = low - (atr * 0.3)  # Slightly below support
+        sl_price = max(atr_sl, support_sl)  # Tighter SL (closer to entry)
+        
+        # Cap SL at 25 points max
+        if entry - sl_price > 25:
+            sl_price = entry - 25
         
         # Risk/Reward Ratio
         risk = entry - sl_price
@@ -302,13 +318,13 @@ class TradingLevelsGenerator:
         }
     
     def _calculate_sell_levels(self, price, atr, high, low, confidence, ml_result) -> Dict:
-        """Calculate SELL setup levels"""
+        """Calculate SELL setup levels using actual support/resistance"""
         
         # LEVEL (Zone): Resistance zone for potential pullback
         level_zone = high  # Recent 20-candle high = resistance zone
         
-        # ENTRY: Current price - small buffer (or rally to resistance)
-        entry = price * (1 - self.buffer_pct / 100)
+        # ENTRY: At current price (no artificial buffer)
+        entry = round(price, 2)
         
         # EXIT TARGET: Based on confidence
         if confidence >= 0.75:
@@ -320,11 +336,14 @@ class TradingLevelsGenerator:
         
         exit_price = entry - target_atr
         
-        # STOPLOSS: Above entry by ATR * multiplier (CAPPED at 20 points max)
-        calculated_sl_distance = atr * self.atr_multiplier
-        max_sl_points = 20.0  # Wider SL for realistic R:R (target 1:10-15)
-        sl_distance = min(calculated_sl_distance, max_sl_points)
-        sl_price = entry + sl_distance
+        # STOPLOSS: Above recent resistance
+        atr_sl = entry + (atr * self.atr_multiplier)
+        resistance_sl = high + (atr * 0.3)  # Slightly above resistance
+        sl_price = min(atr_sl, resistance_sl)  # Tighter SL
+        
+        # Cap SL at 25 points max
+        if sl_price - entry > 25:
+            sl_price = entry + 25
         
         # Risk/Reward Ratio
         risk = sl_price - entry

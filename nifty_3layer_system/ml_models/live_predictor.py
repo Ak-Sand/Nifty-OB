@@ -1,8 +1,8 @@
 """
-LIVE PREDICTOR: Real-Time 30-Min Direction Prediction
-- Loads trained XGBoost model
-- Generates features from live candle data
-- Returns UP/DOWN probability with confidence
+LIVE PREDICTOR: Real-Time Trend-Following Entry Quality Prediction
+- Direction from EMA trend alignment (proven market edge)
+- ML model judges entry TIMING quality (profitable vs unprofitable setup)
+- Only emits signals when trend is clear AND entry quality is high
 """
 
 import pandas as pd
@@ -19,20 +19,21 @@ from ml_models.feature_engineer import FeatureEngineer
 
 
 class LivePredictor:
-    """Real-time direction prediction using trained XGBoost model"""
+    """
+    Trend-following predictor with ML timing filter.
+    
+    OLD approach (failed): ML predicts direction → 50% accuracy = coin flip
+    NEW approach: 
+      - DIRECTION from EMA alignment (5 > 20 > 50 = BUY, opposite = SELL)
+      - ML predicts entry QUALITY (is this a good time to enter?)
+      - Only trade when trend is clear AND ML says timing is good
+    """
     
     def __init__(self, model_path: Optional[str] = None):
-        """
-        Initialize predictor with trained model
-        
-        Args:
-            model_path: Path to saved model (default: latest in models/)
-        """
         self.fe = FeatureEngineer()
         self.model = None
         self.feature_cols = self.fe.get_feature_columns()
         
-        # Load model
         if model_path is None:
             model_path = Path(__file__).parent.parent / "models" / "xgboost_direction_model.pkl"
         
@@ -49,73 +50,128 @@ class LivePredictor:
         logger.info(f"✓ Model loaded: {model_path}")
     
     def prepare_live_data(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Generate features from live candle data, return latest row"""
+        df_features = self.fe.generate_all_features(df)
+        return df_features.iloc[[-1]]
+    
+    def _determine_trend(self, df_prepared: pd.DataFrame) -> tuple:
         """
-        Prepare live candle data for prediction
-        
-        Args:
-            df: DataFrame with OHLCV data (recent 50+ candles for indicators)
+        Determine market direction from EMA alignment.
+        This is the PROVEN edge — trend following works in markets.
         
         Returns:
-            DataFrame with features for latest candle
+            (direction: str, trend_strength: float)
+            direction: 'BUY', 'SELL', or 'NEUTRAL'
+            trend_strength: 0-100 score of how strong the trend alignment is
         """
-        # Generate features
-        df_features = self.fe.generate_all_features(df)
+        # Get EMA values from prepared features
+        close = df_prepared['close'].iloc[-1] if 'close' in df_prepared.columns else 0
+        ema5 = df_prepared['ema_5'].iloc[-1] if 'ema_5' in df_prepared.columns else close
+        ema20 = df_prepared['ema_20'].iloc[-1] if 'ema_20' in df_prepared.columns else close
+        ema50 = df_prepared['ema_50'].iloc[-1] if 'ema_50' in df_prepared.columns else close
         
-        # Return only the latest row (current candle)
-        return df_features.iloc[[-1]]
+        # Check EMA stacking
+        bullish_stack = ema5 > ema20 > ema50  # Perfect uptrend
+        bearish_stack = ema5 < ema20 < ema50  # Perfect downtrend
+        
+        # Partial alignments
+        partial_bull = ema5 > ema20 and close > ema50  # Price above EMA50, short-term up
+        partial_bear = ema5 < ema20 and close < ema50  # Price below EMA50, short-term down
+        
+        # Trend strength based on EMA spreads
+        ema_spread_5_20 = abs(ema5 - ema20) / close * 10000  # In basis points
+        ema_spread_20_50 = abs(ema20 - ema50) / close * 10000
+        
+        if bullish_stack:
+            direction = "BUY"
+            trend_strength = min(80 + ema_spread_5_20 * 2, 100)
+        elif bearish_stack:
+            direction = "SELL"
+            trend_strength = min(80 + ema_spread_5_20 * 2, 100)
+        elif partial_bull:
+            direction = "BUY"
+            trend_strength = min(50 + ema_spread_5_20 * 2, 75)
+        elif partial_bear:
+            direction = "SELL"
+            trend_strength = min(50 + ema_spread_5_20 * 2, 75)
+        else:
+            direction = "NEUTRAL"
+            trend_strength = 0
+        
+        return direction, trend_strength
     
     def predict_direction(self, df: pd.DataFrame) -> Dict:
         """
-        Predict 30-min direction from live data
-        
-        Args:
-            df: DataFrame with recent OHLCV candles (minimum 50)
+        Predict using TREND for direction + ML for entry timing quality.
         
         Returns:
-            Dictionary with prediction results:
             {
-                'direction': 'BUY' or 'SELL',
-                'confidence': float (0-100),
+                'direction': 'BUY' | 'SELL' | 'NEUTRAL',
+                'confidence': float (0-100) — overall signal confidence,
+                'entry_quality': float (0-100) — ML's estimate of entry timing quality,
+                'trend_strength': float (0-100) — EMA alignment strength,
                 'up_probability': float (0-100),
                 'down_probability': float (0-100),
-                'timestamp': str,
-                'action': 'BUY' | 'SELL' | 'WAIT'
+                'action': 'BUY' | 'SELL' | 'WAIT',
+                'timestamp': str
             }
         """
         try:
             # Prepare features
             df_prepared = self.prepare_live_data(df)
-            
-            # Extract features
             X = df_prepared[self.feature_cols]
             
-            # Predict (preserve column order, bypass feature name validation issues)
-            prediction = self.model.predict(X, validate_features=False)[0]  # 0 or 1
-            probabilities = self.model.predict_proba(X, validate_features=False)[0]  # [prob_down, prob_up]
+            # === DIRECTION from trend alignment (not ML) ===
+            direction, trend_strength = self._determine_trend(df_prepared)
             
-            # Interpret results
-            down_prob = probabilities[0] * 100
-            up_prob = probabilities[1] * 100
+            # === ENTRY QUALITY from ML model ===
+            # Model predicts: "Is this a good time to enter in the trend direction?"
+            # Class 1 = good entry (would have been profitable)
+            # Class 0 = bad entry (would have lost)
+            probabilities = self.model.predict_proba(X, validate_features=False)[0]
+            entry_quality = probabilities[1] * 100  # Probability of profitable entry
             
-            direction = "BUY" if prediction == 1 else "SELL"
-            confidence = max(down_prob, up_prob)
-            
-            # Decision logic: Only trade if confidence > 60%
-            if confidence >= 60:
-                action = direction
-            else:
+            # === COMBINED CONFIDENCE ===
+            # confidence = blend of trend strength and entry quality
+            if direction == "NEUTRAL":
+                confidence = entry_quality * 0.3  # Low confidence when no trend
                 action = "WAIT"
+            else:
+                confidence = (trend_strength * 0.4 + entry_quality * 0.6)
+                
+                # Only trade if both trend and timing agree
+                if entry_quality >= 55 and trend_strength >= 50:
+                    action = direction
+                else:
+                    action = "WAIT"
+            
+            # For backward compatibility: up/down probabilities
+            if direction == "BUY":
+                up_prob = confidence
+                down_prob = 100 - confidence
+            elif direction == "SELL":
+                up_prob = 100 - confidence
+                down_prob = confidence
+            else:
+                up_prob = 50
+                down_prob = 50
             
             result = {
                 'direction': direction,
                 'confidence': round(confidence, 2),
+                'entry_quality': round(entry_quality, 2),
+                'trend_strength': round(trend_strength, 2),
                 'up_probability': round(up_prob, 2),
                 'down_probability': round(down_prob, 2),
                 'timestamp': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 'action': action
             }
             
-            logger.info(f"Prediction: {direction} | Confidence: {confidence:.1f}% | Action: {action}")
+            logger.info(
+                f"Prediction: {direction} | Trend: {trend_strength:.0f}% | "
+                f"Entry Quality: {entry_quality:.0f}% | Confidence: {confidence:.0f}% | "
+                f"Action: {action}"
+            )
             
             return result
         
@@ -124,20 +180,10 @@ class LivePredictor:
             raise
     
     def predict_from_current_candle(self, current_candle: Dict) -> Dict:
-        """
-        Predict from single candle dict (for integration with analyzer.py)
-        
-        Args:
-            current_candle: Dict with keys: open, high, low, close, volume, timestamp
-        
-        Returns:
-            Prediction dictionary
-        """
-        # Convert to DataFrame
+        """Predict from single candle dict"""
         df = pd.DataFrame([current_candle])
         df['timestamp'] = pd.to_datetime(df['timestamp'])
         df.set_index('timestamp', inplace=True)
-        
         return self.predict_direction(df)
 
 

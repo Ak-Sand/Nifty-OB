@@ -196,14 +196,10 @@ class ModelRetrainingPipeline:
         logger.info(f"💾 STEP 6: SAVING NEW MODEL")
         logger.info(f"{'='*70}")
         
-        # Model already saved by trainer, just log it
-        model_path = self.models_dir / "xgboost_direction_model.pkl"
-        metrics_path = self.models_dir / "model_metrics.json"
-        importance_path = self.models_dir / "feature_importance.csv"
+        # Actually save the model to disk
+        model_path = self.trainer.save_model()
         
         logger.info(f"\n✓ Model saved: {model_path}")
-        logger.info(f"✓ Metrics saved: {metrics_path}")
-        logger.info(f"✓ Feature importance: {importance_path}")
         logger.info(f"\n✓ Ready for live trading!")
     
     def run_full_pipeline(self) -> dict:

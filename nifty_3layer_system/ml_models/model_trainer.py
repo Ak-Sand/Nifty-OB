@@ -70,33 +70,40 @@ class ModelTrainer:
     
     def train_model(self, X_train, y_train):
         """
-        Train XGBoost classifier with optimized hyperparameters
+        Train XGBoost classifier with hyperparameters tuned for
+        financial time series direction prediction.
         
-        Hyperparameters tuned for financial time series:
-        - max_depth: 6 (prevent overfitting)
-        - learning_rate: 0.05 (slower, more stable)
-        - n_estimators: 200 (enough trees for complex patterns)
-        - subsample: 0.8 (row sampling for robustness)
-        - colsample_bytree: 0.8 (feature sampling)
+        Key changes from v1:
+        - max_depth: 4 (shallow trees → less overfitting on noise)
+        - n_estimators: 300 (more trees with smaller learning rate)
+        - reg_alpha + reg_lambda: L1/L2 regularization
+        - scale_pos_weight: auto-computed for class balance
         """
         logger.info("Training XGBoost model...")
         
         # Convert -1/1 labels to 0/1 (XGBoost requirement)
         y_train = np.where(y_train == 1, 1, 0)
         
-        # Optimized hyperparameters
+        # Auto-compute class weight for imbalanced data
+        n_neg = (y_train == 0).sum()
+        n_pos = (y_train == 1).sum()
+        spw = n_neg / n_pos if n_pos > 0 else 1.0
+        
+        # Tuned hyperparameters — prioritize generalization over training accuracy
         params = {
             'objective': 'binary:logistic',
-            'max_depth': 6,
-            'learning_rate': 0.05,
-            'n_estimators': 200,
-            'subsample': 0.8,
-            'colsample_bytree': 0.8,
-            'min_child_weight': 3,
-            'gamma': 0.1,
+            'max_depth': 4,              # Shallow trees → less overfit
+            'learning_rate': 0.03,       # Slower learning
+            'n_estimators': 300,         # More trees to compensate for lower LR
+            'subsample': 0.7,            # More aggressive row sampling
+            'colsample_bytree': 0.6,     # More aggressive feature sampling
+            'min_child_weight': 10,      # Larger min leaf → less noise fitting
+            'gamma': 0.3,               # Higher split threshold
+            'reg_alpha': 0.5,           # L1 regularization
+            'reg_lambda': 2.0,          # L2 regularization
+            'scale_pos_weight': spw,    # Class balance
             'random_state': 42,
             'eval_metric': 'logloss',
-            'use_label_encoder': False
         }
         
         # Train model
