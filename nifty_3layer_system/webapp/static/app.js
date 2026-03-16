@@ -212,6 +212,9 @@ function setPriceLines(levels) {
 
   lastLevels = levels;
   lastLevelGeneratedTime = Date.now();
+
+  // Persist to sessionStorage so levels survive timeframe switches & page refreshes
+  try { sessionStorage.setItem('levels_' + activeSymbol, JSON.stringify(levels)); } catch {}
 }
 
 // ══════════════════════════════════════════════════════════════════
@@ -449,6 +452,35 @@ async function generateLevels(symbol) {
 
 async function restoreCachedLevels(symbol) {
   if (!isChartReady || !candleSeries) return;
+
+  // 1. Try in-memory (fastest – same page session)
+  if (lastLevels && lastLevels.direction) {
+    setPriceLines(lastLevels);
+    updateLevelsCard(lastLevels);
+    setStatus(`✓ Restored ${lastLevels.direction} levels`);
+    return;
+  }
+
+  // 2. Try sessionStorage (survives timeframe switches & page refresh)
+  try {
+    const saved = sessionStorage.getItem(`levels_${symbol}`);
+    if (saved) {
+      const lv = JSON.parse(saved);
+      if (lv && lv.direction) {
+        lv.entry       = Number(lv.entry);
+        lv.exit_target = Number(lv.exit_target);
+        lv.stoploss    = Number(lv.stoploss);
+        if ([lv.entry, lv.exit_target, lv.stoploss].every(Number.isFinite)) {
+          setPriceLines(lv);
+        }
+        updateLevelsCard(lv);
+        setStatus(`✓ Restored ${lv.direction} levels`);
+        return;
+      }
+    }
+  } catch {}
+
+  // 3. Fall back to server cache (survives browser close if server is still running)
   try {
     const res = await fetch(`/api/cached-levels?symbol=${symbol}`);
     if (!res.ok) return;
@@ -486,13 +518,13 @@ async function switchSymbol(symbol) {
   destroyChart();
   initChart();
 
-  // Reset level state
+  // Reset level state for new symbol (different symbol = different levels)
   lastLevels = null;
   lastLevelGeneratedTime = null;
   activeHistoryId = null;
   _ocScrollToATM = true;
 
-  // CRITICAL: Load data FIRST, then start WS (prevents race condition)
+  // CRITICAL: Load data FIRST, then restore levels, then start WS
   await loadData(activeSymbol);
   await restoreCachedLevels(activeSymbol);
   connectStream(activeSymbol);
