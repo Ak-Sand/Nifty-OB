@@ -48,6 +48,30 @@ let activeHistoryId = null;    // currently selected history item
 
 const IST_OFFSET = 19800;           // 5h30m in seconds
 const LEVEL_VALIDITY_MS = 15 * 60 * 1000;
+
+// ── Sound alerts (Web Audio API — no external files needed) ──
+const _audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+function _playBeep(freq = 800, duration = 0.15, type = 'sine') {
+  try {
+    const osc = _audioCtx.createOscillator();
+    const gain = _audioCtx.createGain();
+    osc.connect(gain);
+    gain.connect(_audioCtx.destination);
+    osc.type = type;
+    osc.frequency.value = freq;
+    gain.gain.setValueAtTime(0.3, _audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.01, _audioCtx.currentTime + duration);
+    osc.start(_audioCtx.currentTime);
+    osc.stop(_audioCtx.currentTime + duration);
+  } catch {}
+}
+function alertSoundEntry() { _playBeep(880, 0.1); setTimeout(() => _playBeep(1100, 0.1), 120); }
+function alertSoundSL() { _playBeep(300, 0.3, 'square'); setTimeout(() => _playBeep(200, 0.4, 'square'), 350); }
+function alertSoundTarget() { _playBeep(1000, 0.1); setTimeout(() => _playBeep(1200, 0.1), 120); setTimeout(() => _playBeep(1500, 0.15), 250); }
+function alertSoundKillSwitch() { for (let i = 0; i < 5; i++) setTimeout(() => _playBeep(400, 0.15, 'sawtooth'), i * 200); }
+
+// ── Kill switch state ──
+let _killSwitchActive = false;
 const WS_RECONNECT_MS = 3000;       // reconnect after 3s
 
 // ── Safe helpers ──
@@ -721,7 +745,7 @@ async function loadStats() {
   }
 }
 
-document.getElementById('refreshStats')?.addEventListener('click', loadStats);
+// refreshStats click handler is set at bottom of file (includes equity curve)
 
 // Qty +/- buttons
 document.getElementById('qtyMinus')?.addEventListener('click', () => {
@@ -773,6 +797,7 @@ waitForLibrary(async () => {
   loadStats();
   loadHistory(activeSymbol);
   loadPositions();  // Always load positions on startup
+  loadEquityCurve(); // Load P&L equity curve
 
   // Restore last active tab (default to options since levels/stats tabs removed)
   const savedTab = sessionStorage.getItem('activeTab');
@@ -1053,8 +1078,17 @@ async function enterPosition(optionType, strike, ltp, securityId, lotSizePerLot)
         num_lots: qty
       })
     });
-    if (!res.ok) throw new Error(res.status);
+    if (!res.ok) {
+      if (res.status === 403) {
+        const err = await res.json();
+        alertSoundKillSwitch();
+        showOutcomeToast('BLOCKED', err.detail || 'Kill switch active', 0);
+        return;
+      }
+      throw new Error(res.status);
+    }
     const data = await res.json();
+    alertSoundEntry();
     showOutcomeToast('ENTRY', `${optionType} ${strike} x${qty} lot${qty>1?'s':''} | ₹${(ltp * totalLots).toFixed(2)}`, ltp);
     loadPositions();
     if (ocData) renderOptionChain(ocData);
@@ -1262,6 +1296,11 @@ async function loadPositions() {
           <span>${curLtp.toFixed(2)}</span>
           <span class="pos-pnl ${pnlClass}">${pnlSign}₹${pnl.toFixed(2)}</span>
         </div>
+        <div class="pos-risk-line">
+          <input type="number" class="pos-risk-input" id="posSL_${p.id}" placeholder="SL" step="0.5" title="Stop Loss price" />
+          <input type="number" class="pos-risk-input" id="posTgt_${p.id}" placeholder="Target" step="0.5" title="Target price" />
+          <button class="pos-risk-btn" onclick="setPositionRisk(${p.id})" title="Set SL/Target for auto-exit">🛡️</button>
+        </div>
         <div class="pos-controls-line">
           <div class="pos-lot-ctrl">
             <button class="pos-lot-btn" onclick="posLotAdj(${p.id},-1)">−</button>
@@ -1300,6 +1339,8 @@ function connectOptionStream() {
       const msg = JSON.parse(event.data);
       if (msg.type === 'option_tick') {
         updateOptionLtp(msg.security_id, msg.ltp, msg.strike, msg.option_type);
+      } else if (msg.type === 'alert') {
+        _handleServerAlert(msg);
       }
     } catch (e) {
       console.error('Option WS msg error:', e);
@@ -1399,6 +1440,11 @@ function _renderPositionsFromCache() {
         <span>${curLtp.toFixed(2)}</span>
         <span class="pos-pnl ${pnlClass}">${pnlSign}₹${pnl.toFixed(2)}</span>
       </div>
+      <div class="pos-risk-line">
+        <input type="number" class="pos-risk-input" id="posSL_${p.id}" placeholder="SL" step="0.5" title="Stop Loss price" />
+        <input type="number" class="pos-risk-input" id="posTgt_${p.id}" placeholder="Target" step="0.5" title="Target price" />
+        <button class="pos-risk-btn" onclick="setPositionRisk(${p.id})" title="Set SL/Target for auto-exit">🛡️</button>
+      </div>
       <div class="pos-controls-line">
         <div class="pos-lot-ctrl">
           <button class="pos-lot-btn" onclick="posLotAdj(${p.id},-1)">−</button>
@@ -1456,3 +1502,154 @@ setInterval(() => {
     connectOptionStream();
   }
 }, 10000);
+
+// ══════════════════════════════════════════════════════════════════
+// SERVER ALERT HANDLER (SL/Target hit, Kill Switch)
+// ══════════════════════════════════════════════════════════════════
+function _handleServerAlert(msg) {
+  const at = msg.alert_type;
+  if (at === 'SL_HIT') {
+    alertSoundSL();
+    showOutcomeToast('SL HIT', `${msg.option_type} ${msg.strike} | P&L: ₹${msg.pnl?.toFixed(2)}`, msg.ltp || 0);
+    loadPositions();
+    setTimeout(loadStats, 1000);
+  } else if (at === 'TARGET_HIT') {
+    alertSoundTarget();
+    showOutcomeToast('TARGET', `${msg.option_type} ${msg.strike} | P&L: ₹${msg.pnl?.toFixed(2)}`, msg.ltp || 0);
+    loadPositions();
+    setTimeout(loadStats, 1000);
+  } else if (at === 'KILL_SWITCH') {
+    alertSoundKillSwitch();
+    _killSwitchActive = true;
+    _showKillSwitchBanner(msg.daily_pnl, msg.limit);
+  }
+}
+
+function _showKillSwitchBanner(dailyPnl, limit) {
+  let banner = document.getElementById('killSwitchBanner');
+  if (!banner) {
+    banner = document.createElement('div');
+    banner.id = 'killSwitchBanner';
+    banner.className = 'kill-switch-banner';
+    document.body.prepend(banner);
+  }
+  banner.innerHTML = `🚨 KILL SWITCH ACTIVE — Daily loss ₹${Math.abs(dailyPnl||0).toFixed(0)} exceeds limit ₹${limit||0} — New entries blocked <button onclick="resetKillSwitch()" class="ks-reset-btn">Reset</button>`;
+  banner.style.display = 'block';
+}
+
+async function resetKillSwitch() {
+  try {
+    await fetch('/api/reset-kill-switch', { method: 'POST' });
+    _killSwitchActive = false;
+    const banner = document.getElementById('killSwitchBanner');
+    if (banner) banner.style.display = 'none';
+  } catch (e) { console.error('Reset kill switch fail:', e); }
+}
+
+// ══════════════════════════════════════════════════════════════════
+// SL/TARGET PER POSITION
+// ══════════════════════════════════════════════════════════════════
+async function setPositionRisk(posId) {
+  const slEl = document.getElementById(`posSL_${posId}`);
+  const tgtEl = document.getElementById(`posTgt_${posId}`);
+  const sl = slEl ? parseFloat(slEl.value) : null;
+  const target = tgtEl ? parseFloat(tgtEl.value) : null;
+  if (!sl && !target) return;
+  try {
+    const body = { position_id: posId };
+    if (sl && sl > 0) body.sl = sl;
+    if (target && target > 0) body.target = target;
+    const res = await fetch('/api/set-position-risk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    if (!res.ok) throw new Error(res.status);
+    const data = await res.json();
+    showOutcomeToast('RISK SET', `SL: ${data.risk?.sl || '--'} | Target: ${data.risk?.target || '--'}`, 0);
+    _playBeep(600, 0.08);
+  } catch (e) { console.error('setRisk fail:', e); }
+}
+
+// ══════════════════════════════════════════════════════════════════
+// EQUITY CURVE CHART
+// ══════════════════════════════════════════════════════════════════
+let equityChart = null;
+let equityLine = null;
+
+async function loadEquityCurve() {
+  try {
+    const res = await fetch('/api/equity-curve');
+    if (!res.ok) return;
+    const data = await res.json();
+    const equity = data.equity || [];
+    if (!equity.length) return;
+
+    const container = document.getElementById('equityCurveChart');
+    if (!container) return;
+
+    if (!equityChart) {
+      equityChart = LightweightCharts.createChart(container, {
+        width: container.clientWidth,
+        height: 200,
+        layout: { background: { type: 'solid', color: '#111827' }, textColor: '#9ca3af', fontSize: 11 },
+        grid: { vertLines: { color: 'rgba(255,255,255,0.04)' }, horzLines: { color: 'rgba(255,255,255,0.04)' } },
+        rightPriceScale: { borderColor: 'rgba(255,255,255,0.1)' },
+        timeScale: { borderColor: 'rgba(255,255,255,0.1)', timeVisible: false },
+        crosshair: { mode: 0 },
+      });
+      equityLine = equityChart.addAreaSeries({
+        lineColor: '#6366f1',
+        topColor: 'rgba(99,102,241,0.3)',
+        bottomColor: 'rgba(99,102,241,0.02)',
+        lineWidth: 2,
+      });
+      // Resize observer
+      new ResizeObserver(() => {
+        equityChart.applyOptions({ width: container.clientWidth });
+      }).observe(container);
+    }
+
+    const chartData = equity.map(e => ({
+      time: e.date,
+      value: e.cumulative,
+    }));
+    equityLine.setData(chartData);
+  } catch (e) {
+    console.error('Equity curve fail:', e);
+  }
+}
+
+// Check kill switch on load and periodically
+async function checkRiskStatus() {
+  try {
+    const res = await fetch('/api/risk-status');
+    if (!res.ok) return;
+    const data = await res.json();
+    _killSwitchActive = data.kill_switch_active;
+    if (_killSwitchActive) {
+      _showKillSwitchBanner(null, data.daily_loss_limit);
+    }
+  } catch {}
+}
+checkRiskStatus();
+setInterval(checkRiskStatus, 30000);
+
+// Daily limit button
+document.getElementById('setDailyLimitBtn')?.addEventListener('click', async () => {
+  const val = parseFloat(document.getElementById('dailyLimitInput')?.value) || 5000;
+  try {
+    const res = await fetch('/api/set-daily-limit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ limit: val })
+    });
+    if (res.ok) {
+      _playBeep(600, 0.08);
+      showOutcomeToast('LIMIT', `Daily loss limit set to ₹${val}`, 0);
+    }
+  } catch (e) { console.error('Set daily limit fail:', e); }
+});
+
+// Reload equity curve on stats refresh
+document.getElementById('refreshStats')?.addEventListener('click', () => { loadStats(); loadEquityCurve(); });

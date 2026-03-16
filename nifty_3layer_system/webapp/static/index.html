@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NIFTY/SENSEX Levels Dashboard</title>
-  <link rel="stylesheet" href="/static/styles.css?v=36" />
+  <link rel="stylesheet" href="/static/styles.css?v=37" />
   <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -21,6 +21,7 @@
         <div class="segmented">
           <button class="seg-btn active" data-symbol="NIFTY">NIFTY</button>
           <button class="seg-btn" data-symbol="SENSEX">SENSEX</button>
+          <button class="seg-btn" data-symbol="BANKNIFTY">BANKNIFTY</button>
         </div>
       </div>
       <div class="header-right">
@@ -242,9 +243,20 @@
           </table>
         </div>
       </div>
+      <div class="equity-curve-section">
+        <div class="equity-curve-header">
+          <h3>📈 Equity Curve</h3>
+          <div class="daily-limit-ctrl">
+            <span class="daily-limit-label">Daily Loss Limit: ₹</span>
+            <input type="number" id="dailyLimitInput" value="5000" min="100" step="500" class="daily-limit-input" />
+            <button id="setDailyLimitBtn" class="small-btn">Set</button>
+          </div>
+        </div>
+        <div id="equityCurveChart" class="equity-chart-container"></div>
+      </div>
     </section>
   </div>
 
-  <script src="/static/app.js?v=36"></script>
+  <script src="/static/app.js?v=37"></script>
 </body>
 </html>

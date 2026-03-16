@@ -63,6 +63,15 @@ _oc_ws_clients: Set[WebSocket] = set()             # option-stream WS clients
 _oc_subscribed_ids: set = set()                    # currently subscribed option security IDs
 _oc_pending_subscribe: Optional[dict] = None       # pending subscription request
 
+# ── Risk Management State ──
+_DAILY_LOSS_LIMIT: float = 5000.0   # Max daily loss allowed (₹) — kill switch triggers after this
+_KILL_SWITCH_ACTIVE: bool = False   # When True, blocks new entries
+_TRAILING_SL_PCT: float = 0.50     # Trail SL by 50% of move in favor
+
+# ── Position SL/Target tracking ──
+# posId → {"sl": float, "target": float, "trail_high": float, "trailing_sl": float}
+_POSITION_RISK: Dict[int, dict] = {}
+
 # ── Lot size lookup from Dhan security master ──
 _LOT_SIZE_MAP: Dict[str, int] = {}  # security_id (str) → lot_size
 
@@ -199,8 +208,6 @@ async def _start_dhan_stream():
             "timestamp": tick.timestamp.isoformat(),
         }
         asyncio.create_task(stream_hub.broadcast(symbol, payload))
-        
-        # SL/Target auto-tracking disabled — exits are manual via Options tab
 
     # Persistent reconnect loop
     while True:
@@ -217,6 +224,15 @@ async def _start_dhan_stream():
                 await ws.subscribe_ticker(
                     security_id=inst.security_id,
                     exchange_segment=ExchangeSegment.IDX_I,
+                    instrument_type=InstrumentType.INDEX,
+                )
+
+            # BANKNIFTY uses NSE_FO segment
+            bnf = InstrumentManager.get_instrument("BANKNIFTY")
+            if bnf:
+                await ws.subscribe_ticker(
+                    security_id=bnf.security_id,
+                    exchange_segment=ExchangeSegment.NSE_FNO,
                     instrument_type=InstrumentType.INDEX,
                 )
 
@@ -396,6 +412,184 @@ async def _position_ltp_sync_worker():
             logger.debug(f"Position LTP sync error: {e}")
 
 
+# ══════════════════════════════════════════════════════════════════
+# TELEGRAM NOTIFICATIONS
+# ══════════════════════════════════════════════════════════════════
+
+async def _send_telegram(message: str):
+    """Send a message via Telegram bot (non-blocking). Silently fails if not configured."""
+    import os
+    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "")
+    if not bot_token or not chat_id:
+        return
+    try:
+        import httpx
+        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+        async with httpx.AsyncClient(timeout=10) as client:
+            await client.post(url, json={"chat_id": chat_id, "text": message, "parse_mode": "HTML"})
+    except Exception as e:
+        logger.debug(f"Telegram send error: {e}")
+
+
+# ══════════════════════════════════════════════════════════════════
+# AUTO SL/TARGET EXIT + TRAILING SL WORKER
+# ══════════════════════════════════════════════════════════════════
+
+async def _auto_sl_target_worker():
+    """Every 1s: check all open positions against their SL/Target.
+    - If LTP <= SL → auto-exit (SL hit)
+    - If LTP >= Target → auto-exit (Target hit)
+    - Trailing SL: as price moves in favor, SL ratchets up by trail %
+    Also checks daily loss limit (kill switch)."""
+    import sqlite3 as _sq
+    from datetime import timezone, timedelta as td
+    ist = timezone(td(hours=5, minutes=30))
+
+    while True:
+        await asyncio.sleep(1)
+        if not OPTION_LTP_CACHE:
+            continue
+
+        try:
+            conn = _sq.connect("data/trading_metrics.db")
+            conn.row_factory = _sq.Row
+            cur = conn.cursor()
+            cur.execute("""
+                SELECT id, symbol, option_type, strike, security_id, entry_ltp, lot_size, num_lots
+                FROM option_positions WHERE status = 'OPEN' AND security_id > 0
+            """)
+            rows = cur.fetchall()
+            conn.close()
+
+            if not rows:
+                continue
+
+            for r in rows:
+                sec_id = str(r["security_id"])
+                ltp = OPTION_LTP_CACHE.get(sec_id)
+                if ltp is None:
+                    continue
+
+                pos_id = r["id"]
+                entry = r["entry_ltp"]
+                lot_size = r["lot_size"] or 1
+                risk = _POSITION_RISK.get(pos_id)
+
+                if not risk:
+                    continue  # No SL/Target set for this position
+
+                sl = risk.get("trailing_sl") or risk.get("sl")
+                target = risk.get("target")
+                trail_high = risk.get("trail_high", entry)
+
+                # ── Trailing SL update ──
+                if ltp > trail_high:
+                    risk["trail_high"] = ltp
+                    move = ltp - entry
+                    if move > 0:
+                        new_trailing_sl = entry + (move * _TRAILING_SL_PCT)
+                        if new_trailing_sl > (risk.get("trailing_sl") or 0):
+                            risk["trailing_sl"] = round(new_trailing_sl, 2)
+                            sl = risk["trailing_sl"]
+
+                # ── Check SL hit ──
+                if sl and ltp <= sl:
+                    pnl = (ltp - entry) * lot_size
+                    await _auto_exit_position(pos_id, ltp, round(pnl, 2), "SL_HIT")
+                    msg = f"⛔ <b>SL HIT</b>\n{r['option_type']} {r['strike']} x{r['num_lots'] or 1}\nEntry: ₹{entry} → Exit: ₹{ltp}\nP&L: ₹{pnl:.2f}"
+                    asyncio.create_task(_send_telegram(msg))
+                    asyncio.create_task(_broadcast_alert("SL_HIT", pos_id, r, ltp, pnl))
+                    continue
+
+                # ── Check Target hit ──
+                if target and ltp >= target:
+                    pnl = (ltp - entry) * lot_size
+                    await _auto_exit_position(pos_id, ltp, round(pnl, 2), "TARGET_HIT")
+                    msg = f"🎯 <b>TARGET HIT</b>\n{r['option_type']} {r['strike']} x{r['num_lots'] or 1}\nEntry: ₹{entry} → Exit: ₹{ltp}\nP&L: ₹{pnl:.2f}"
+                    asyncio.create_task(_send_telegram(msg))
+                    asyncio.create_task(_broadcast_alert("TARGET_HIT", pos_id, r, ltp, pnl))
+
+            # ── Daily Loss Limit Check (Kill Switch) ──
+            await _check_daily_loss_limit()
+
+        except Exception as e:
+            logger.debug(f"Auto SL/Target worker error: {e}")
+
+
+async def _auto_exit_position(pos_id: int, exit_ltp: float, pnl: float, outcome: str):
+    """Close a position automatically (SL/Target hit)."""
+    import sqlite3 as _sq
+    from datetime import timezone, timedelta as td
+    ist = timezone(td(hours=5, minutes=30))
+    now_ist = datetime.now(ist).strftime('%Y-%m-%d %H:%M:%S')
+
+    try:
+        conn = _sq.connect("data/trading_metrics.db")
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE option_positions SET status = 'CLOSED', outcome = ?,
+            exit_ltp = ?, exit_time = ?, pnl = ? WHERE id = ? AND status = 'OPEN'
+        """, (outcome, exit_ltp, now_ist, pnl, pos_id))
+        conn.commit()
+        conn.close()
+        # Clean up risk tracking
+        _POSITION_RISK.pop(pos_id, None)
+        logger.info(f"✓ AUTO EXIT [{outcome}]: ID:{pos_id} | Exit: {exit_ltp} | P&L: ₹{pnl}")
+    except Exception as e:
+        logger.error(f"Auto exit error for pos {pos_id}: {e}")
+
+
+async def _broadcast_alert(alert_type: str, pos_id: int, pos_row, ltp: float, pnl: float):
+    """Broadcast alert to all option-stream WS clients."""
+    payload = {
+        "type": "alert",
+        "alert_type": alert_type,
+        "position_id": pos_id,
+        "option_type": pos_row["option_type"],
+        "strike": pos_row["strike"],
+        "symbol": pos_row["symbol"],
+        "ltp": ltp,
+        "pnl": round(pnl, 2),
+    }
+    await _broadcast_option_tick(payload)
+
+
+async def _check_daily_loss_limit():
+    """Check if today's realized loss exceeds the daily limit → activate kill switch."""
+    global _KILL_SWITCH_ACTIVE
+    import sqlite3 as _sq
+    from datetime import timezone, timedelta as td
+    ist = timezone(td(hours=5, minutes=30))
+    today_ist = datetime.now(ist).strftime('%Y-%m-%d')
+
+    try:
+        conn = _sq.connect("data/trading_metrics.db")
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT COALESCE(SUM(pnl), 0) as total_pnl
+            FROM option_positions
+            WHERE status = 'CLOSED' AND date(exit_time) = ?
+        """, (today_ist,))
+        row = cur.fetchone()
+        conn.close()
+
+        daily_pnl = row[0] if row else 0
+        if daily_pnl < 0 and abs(daily_pnl) >= _DAILY_LOSS_LIMIT:
+            if not _KILL_SWITCH_ACTIVE:
+                _KILL_SWITCH_ACTIVE = True
+                logger.warning(f"🚨 KILL SWITCH ACTIVATED: Daily loss ₹{abs(daily_pnl):.2f} exceeds limit ₹{_DAILY_LOSS_LIMIT}")
+                msg = f"🚨 <b>KILL SWITCH ACTIVATED</b>\nDaily loss: ₹{abs(daily_pnl):.2f}\nLimit: ₹{_DAILY_LOSS_LIMIT}\nNew entries blocked until tomorrow."
+                asyncio.create_task(_send_telegram(msg))
+                # Broadcast to frontend
+                alert = {"type": "alert", "alert_type": "KILL_SWITCH", "daily_pnl": round(daily_pnl, 2), "limit": _DAILY_LOSS_LIMIT}
+                await _broadcast_option_tick(alert)
+        else:
+            _KILL_SWITCH_ACTIVE = False
+    except Exception as e:
+        logger.debug(f"Daily loss check error: {e}")
+
+
 async def _auto_subscribe_open_positions():
     """On startup, auto-subscribe to WS for all open position security IDs.
     Waits for Dhan WS to connect first, then subscribes without needing option chain tab."""
@@ -450,6 +644,7 @@ async def startup_event():
     asyncio.create_task(_option_subscription_worker())
     asyncio.create_task(_position_ltp_sync_worker())
     asyncio.create_task(_auto_subscribe_open_positions())
+    asyncio.create_task(_auto_sl_target_worker())
 
 
 @app.get("/")
@@ -460,6 +655,116 @@ def index():
 @app.get("/api/health")
 def health():
     return {"status": "ok", "timestamp": datetime.utcnow().isoformat()}
+
+
+# ══════════════════════════════════════════════════════════════════
+# RISK MANAGEMENT APIs
+# ══════════════════════════════════════════════════════════════════
+
+class SetRiskReq(BaseModel):
+    position_id: int
+    sl: Optional[float] = None
+    target: Optional[float] = None
+
+
+class SetDailyLimitReq(BaseModel):
+    limit: float
+
+
+@app.post("/api/set-position-risk")
+def set_position_risk(req: SetRiskReq):
+    """Set SL and/or Target for a position for auto-exit monitoring."""
+    import sqlite3
+    conn = sqlite3.connect("data/trading_metrics.db")
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute("SELECT id, entry_ltp, security_id FROM option_positions WHERE id = ? AND status = 'OPEN'", (req.position_id,))
+    row = cursor.fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Position not found or closed")
+
+    entry = row["entry_ltp"]
+    existing = _POSITION_RISK.get(req.position_id, {})
+    if req.sl is not None:
+        existing["sl"] = req.sl
+        existing["trailing_sl"] = req.sl  # Initialize trailing SL to manual SL
+    if req.target is not None:
+        existing["target"] = req.target
+    existing["trail_high"] = existing.get("trail_high", entry)
+    _POSITION_RISK[req.position_id] = existing
+
+    logger.info(f"✓ Risk set: ID:{req.position_id} | SL:{existing.get('sl')} | Target:{existing.get('target')}")
+    return {"position_id": req.position_id, "risk": existing}
+
+
+@app.post("/api/remove-position-risk")
+def remove_position_risk(req: SetRiskReq):
+    """Remove SL/Target monitoring for a position."""
+    removed = _POSITION_RISK.pop(req.position_id, None)
+    return {"position_id": req.position_id, "removed": removed is not None}
+
+
+@app.get("/api/risk-status")
+def risk_status():
+    """Return current risk management state."""
+    return {
+        "kill_switch_active": _KILL_SWITCH_ACTIVE,
+        "daily_loss_limit": _DAILY_LOSS_LIMIT,
+        "trailing_sl_pct": _TRAILING_SL_PCT,
+        "position_risks": {str(k): v for k, v in _POSITION_RISK.items()},
+    }
+
+
+@app.post("/api/set-daily-limit")
+def set_daily_limit(req: SetDailyLimitReq):
+    """Update the daily loss limit for kill switch."""
+    global _DAILY_LOSS_LIMIT
+    _DAILY_LOSS_LIMIT = max(100, req.limit)
+    logger.info(f"✓ Daily loss limit updated: ₹{_DAILY_LOSS_LIMIT}")
+    return {"daily_loss_limit": _DAILY_LOSS_LIMIT}
+
+
+@app.post("/api/reset-kill-switch")
+def reset_kill_switch():
+    """Manually reset the kill switch."""
+    global _KILL_SWITCH_ACTIVE
+    _KILL_SWITCH_ACTIVE = False
+    logger.info("✓ Kill switch manually reset")
+    return {"kill_switch_active": False}
+
+
+@app.get("/api/equity-curve")
+def equity_curve():
+    """Return daily P&L series for equity curve chart."""
+    import sqlite3
+    conn = sqlite3.connect("data/trading_metrics.db")
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT date(exit_time) as trade_date,
+               SUM(pnl) as daily_pnl,
+               COUNT(*) as trades
+        FROM option_positions
+        WHERE status = 'CLOSED' AND exit_time IS NOT NULL
+        GROUP BY date(exit_time)
+        ORDER BY date(exit_time) ASC
+    """)
+    rows = [dict(r) for r in cur.fetchall()]
+    conn.close()
+
+    # Build cumulative equity
+    cumulative = 0
+    equity = []
+    for r in rows:
+        cumulative += r["daily_pnl"]
+        equity.append({
+            "date": r["trade_date"],
+            "daily_pnl": round(r["daily_pnl"], 2),
+            "cumulative": round(cumulative, 2),
+            "trades": r["trades"],
+        })
+    return {"equity": equity}
 
 
 @app.get("/api/stats")
@@ -1144,6 +1449,10 @@ _init_positions_table()
 @app.post("/api/enter-position")
 def enter_position(req: EnterPositionReq):
     """Log a new option position entry (internal tracking only)."""
+    # ── Kill Switch Check ──
+    if _KILL_SWITCH_ACTIVE:
+        raise HTTPException(status_code=403, detail=f"🚨 KILL SWITCH ACTIVE: Daily loss limit (₹{_DAILY_LOSS_LIMIT}) exceeded. New entries blocked.")
+
     import sqlite3
     from datetime import timezone, timedelta as td
     ist = timezone(td(hours=5, minutes=30))
@@ -1182,6 +1491,11 @@ def enter_position(req: EnterPositionReq):
                 _event_loop
             )
             logger.info(f"  → Auto-subscribed security {sec_id} to WS on entry")
+
+    # Send Telegram notification for new entry
+    if _event_loop:
+        msg = f"📈 <b>POSITION ENTERED</b>\n{req.option_type} {req.strike} x{req.num_lots}\nEntry: ₹{req.entry_ltp} | Size: {req.lot_size}"
+        asyncio.run_coroutine_threadsafe(_send_telegram(msg), _event_loop)
 
     return {"id": pos_id, "status": "OPEN", "lot_size": req.lot_size, "num_lots": req.num_lots, "message": f"{req.option_type} {req.strike} entered @ {req.entry_ltp} x{req.num_lots}"}
 
@@ -1285,7 +1599,12 @@ def exit_position(req: ExitPositionReq):
         """, (exit_ltp, now_ist, round(pnl, 2), req.position_id))
         conn.commit()
         conn.close()
+        _POSITION_RISK.pop(req.position_id, None)  # Clean up risk tracking
         logger.info(f"✓ Position FULL EXIT: ID:{req.position_id} | {pos['option_type']} {pos['strike']} x{total_num_lots} | Exit: {exit_ltp} | P&L: ₹{pnl:.2f}")
+        if _event_loop:
+            emoji = '✅' if pnl >= 0 else '❌'
+            msg = f"{emoji} <b>EXIT</b>\n{pos['option_type']} {pos['strike']} x{total_num_lots}\nEntry: ₹{entry_ltp} → Exit: ₹{exit_ltp}\nP&L: ₹{pnl:.2f}"
+            asyncio.run_coroutine_threadsafe(_send_telegram(msg), _event_loop)
         return {
             "id": req.position_id, "status": "CLOSED", "outcome": "MANUAL_EXIT",
             "exit_price": exit_ltp, "pnl": round(pnl, 2), "lot_size": total_lot_size,
