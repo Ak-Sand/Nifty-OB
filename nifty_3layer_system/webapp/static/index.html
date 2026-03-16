@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NIFTY/SENSEX Levels Dashboard</title>
-  <link rel="stylesheet" href="/static/styles.css?v=38" />
+  <link rel="stylesheet" href="/static/styles.css?v=39" />
   <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -22,6 +22,11 @@
           <button class="seg-btn active" data-symbol="NIFTY">NIFTY</button>
           <button class="seg-btn" data-symbol="SENSEX">SENSEX</button>
           <button class="seg-btn" data-symbol="BANKNIFTY">BANKNIFTY</button>
+        </div>
+        <div class="segmented tf-seg">
+          <button class="tf-btn" data-tf="1">1m</button>
+          <button class="tf-btn active" data-tf="5">5m</button>
+          <button class="tf-btn" data-tf="15">15m</button>
         </div>
       </div>
       <div class="header-right">
@@ -311,6 +316,6 @@
 
   </div>
 
-  <script src="/static/app.js?v=38"></script>
+  <script src="/static/app.js?v=39"></script>
 </body>
 </html>

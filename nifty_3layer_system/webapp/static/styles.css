@@ -62,6 +62,30 @@ body {
 
 .header-center {
   flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* Timeframe selector */
+.tf-seg { padding: 3px; }
+.tf-btn {
+  border: none;
+  padding: 5px 10px;
+  background: transparent;
+  color: var(--muted);
+  border-radius: 8px;
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 11px;
+  transition: background 0.2s, color 0.2s;
+}
+.tf-btn.active {
+  background: var(--yellow);
+  color: #000;
+}
+.tf-btn:hover:not(.active) {
+  background: rgba(255,255,255,0.06);
 }
 
 .header-right {

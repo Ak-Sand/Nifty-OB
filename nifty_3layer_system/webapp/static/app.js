@@ -25,6 +25,7 @@ const zoneEl         = document.getElementById('zone');
 const noteEl         = document.getElementById('note');
 const refreshBtn     = document.getElementById('refreshBtn');
 const symbolButtons  = document.querySelectorAll('.seg-btn');
+const tfButtons      = document.querySelectorAll('.tf-btn');
 const statusText     = document.getElementById('statusText');
 const signalStrFill  = document.getElementById('signalStrFill');
 const signalStrVal   = document.getElementById('signalStrVal');
@@ -32,6 +33,7 @@ const qtyInput       = document.getElementById('qtyInput');
 
 // ── State ──
 let activeSymbol = sessionStorage.getItem('activeSymbol') || 'NIFTY';
+let activeInterval = parseInt(sessionStorage.getItem('activeInterval')) || 5; // 1, 5, or 15
 let chart = null;
 let candleSeries = null;
 let priceLines = [];
@@ -318,7 +320,7 @@ function connectStream(symbol) {
       // Candle update logic:
       //   Compare wall-clock IST epoch with lastCandle.time boundary
       const nowIST = Math.floor(Date.now() / 1000) + IST_OFFSET;
-      const INTERVAL = 300; // 5 min
+      const INTERVAL = activeInterval * 60;
       const nextBoundary = lastCandle.time + INTERVAL;
 
       if (nowIST >= nextBoundary) {
@@ -374,7 +376,7 @@ async function loadData(symbol) {
       await new Promise(r => setTimeout(r, 80));
     }
 
-    const res = await fetch(`/api/candles?symbol=${symbol}&interval=5&days=5`);
+    const res = await fetch(`/api/candles?symbol=${symbol}&interval=${activeInterval}&days=5`);
     if (!res.ok) throw new Error(`Candles API ${res.status}`);
     const body = await res.json();
     let candles = Array.isArray(body) ? body : (body.candles || []);
@@ -415,7 +417,7 @@ async function loadData(symbol) {
 async function fetchAndApplyLevels(symbol) {
   if (!isChartReady || !candleSeries) return;
   try {
-    const res = await fetch(`/api/levels?symbol=${symbol}&interval=5&days=5`);
+    const res = await fetch(`/api/levels?symbol=${symbol}&interval=${activeInterval}&days=5`);
     if (!res.ok) return;
     const lv = await res.json();
     if (lv && lv.direction) {
@@ -511,6 +513,31 @@ symbolButtons.forEach(btn => {
     symbolButtons.forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     switchSymbol(btn.dataset.symbol);
+  });
+});
+
+// ── Timeframe switching ──
+async function switchTimeframe(tf) {
+  activeInterval = tf;
+  sessionStorage.setItem('activeInterval', tf);
+
+  // Full chart teardown + rebuild for clean candle alignment
+  destroyChart();
+  initChart();
+
+  lastCandle = null;
+  lastLevels = null;
+  lastLevelGeneratedTime = null;
+
+  await loadData(activeSymbol);
+  startAutoRefresh();
+}
+
+tfButtons.forEach(btn => {
+  btn.addEventListener('click', () => {
+    tfButtons.forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    switchTimeframe(parseInt(btn.dataset.tf));
   });
 });
 
@@ -785,6 +812,10 @@ waitForLibrary(async () => {
   // Restore saved symbol button highlight
   symbolButtons.forEach(b => {
     b.classList.toggle('active', b.dataset.symbol === activeSymbol);
+  });
+  // Restore saved timeframe button highlight
+  tfButtons.forEach(b => {
+    b.classList.toggle('active', parseInt(b.dataset.tf) === activeInterval);
   });
 
   initChart();
@@ -1666,14 +1697,14 @@ async function runBacktest() {
   const results = document.getElementById('btResults');
 
   const params = {
-    symbol: _currentSymbol,
+    symbol: activeSymbol,
     days: parseInt(document.getElementById('btDays')?.value) || 30,
     sl_points: parseFloat(document.getElementById('btSL')?.value) || 20,
     target_points: parseFloat(document.getElementById('btTarget')?.value) || 40,
     trailing_sl_pct: (parseFloat(document.getElementById('btTrail')?.value) || 50) / 100,
     lot_size: parseInt(document.getElementById('btLots')?.value) || 75,
     initial_capital: 100000,
-    interval: 5,
+    interval: activeInterval,
     max_concurrent: 2,
   };
 
@@ -1830,7 +1861,7 @@ async function loadOiHeatmap() {
   container.innerHTML = '<div style="text-align:center;padding:20px;color:var(--muted)">Loading OI data...</div>';
 
   try {
-    const res = await fetch(`/api/oi-heatmap?symbol=${_currentSymbol}`);
+    const res = await fetch(`/api/oi-heatmap?symbol=${activeSymbol}`);
     if (!res.ok) throw new Error('Failed to load OI data');
     const data = await res.json();
 
