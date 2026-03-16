@@ -494,6 +494,7 @@ async function switchSymbol(symbol) {
 
   // CRITICAL: Load data FIRST, then start WS (prevents race condition)
   await loadData(activeSymbol);
+  await restoreCachedLevels(activeSymbol);
   connectStream(activeSymbol);
   startAutoRefresh();
 
@@ -526,10 +527,9 @@ async function switchTimeframe(tf) {
   initChart();
 
   lastCandle = null;
-  lastLevels = null;
-  lastLevelGeneratedTime = null;
 
   await loadData(activeSymbol);
+  await restoreCachedLevels(activeSymbol);
   startAutoRefresh();
 }
 
