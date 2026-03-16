@@ -1653,3 +1653,360 @@ document.getElementById('setDailyLimitBtn')?.addEventListener('click', async () 
 
 // Reload equity curve on stats refresh
 document.getElementById('refreshStats')?.addEventListener('click', () => { loadStats(); loadEquityCurve(); });
+
+// ══════════════════════════════════════════════════════════════
+// BACKTESTING ENGINE
+// ══════════════════════════════════════════════════════════════
+
+let _btEquityChart = null;
+
+async function runBacktest() {
+  const btn = document.getElementById('runBacktestBtn');
+  const status = document.getElementById('btStatus');
+  const results = document.getElementById('btResults');
+
+  const params = {
+    symbol: _currentSymbol,
+    days: parseInt(document.getElementById('btDays')?.value) || 30,
+    sl_points: parseFloat(document.getElementById('btSL')?.value) || 20,
+    target_points: parseFloat(document.getElementById('btTarget')?.value) || 40,
+    trailing_sl_pct: (parseFloat(document.getElementById('btTrail')?.value) || 50) / 100,
+    lot_size: parseInt(document.getElementById('btLots')?.value) || 75,
+    initial_capital: 100000,
+    interval: 5,
+    max_concurrent: 2,
+  };
+
+  btn.disabled = true;
+  btn.textContent = '⏳ Running...';
+  status.style.display = 'block';
+  status.className = 'bt-status loading';
+  status.textContent = `Running backtest on ${params.symbol} for ${params.days} days...`;
+  results.style.display = 'none';
+
+  try {
+    const res = await fetch('/api/backtest/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params)
+    });
+
+    if (!res.ok) {
+      const err = await res.json();
+      throw new Error(err.detail || 'Backtest failed');
+    }
+
+    const data = await res.json();
+    status.style.display = 'none';
+    results.style.display = 'block';
+    _renderBacktestResults(data);
+    alertSoundEntry();
+
+  } catch (e) {
+    status.className = 'bt-status error';
+    status.textContent = `Error: ${e.message}`;
+    alertSoundSL();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '▶ Run Backtest';
+  }
+}
+
+function _renderBacktestResults(data) {
+  const m = data.metrics;
+  const metricsEl = document.getElementById('btMetrics');
+
+  const metrics = [
+    { label: 'Total Trades', val: m.total_trades, cls: '' },
+    { label: 'Win Rate', val: m.win_rate + '%', cls: m.win_rate >= 50 ? 'positive' : 'negative' },
+    { label: 'Total P&L', val: '₹' + m.total_pnl.toLocaleString(), cls: m.total_pnl >= 0 ? 'positive' : 'negative' },
+    { label: 'Return', val: m.return_pct + '%', cls: m.return_pct >= 0 ? 'positive' : 'negative' },
+    { label: 'Sharpe', val: m.sharpe_ratio, cls: m.sharpe_ratio >= 1 ? 'positive' : '' },
+    { label: 'Profit Factor', val: m.profit_factor, cls: m.profit_factor >= 1.5 ? 'positive' : '' },
+    { label: 'Max DD', val: '₹' + m.max_drawdown.toLocaleString(), cls: 'negative' },
+    { label: 'Avg Win', val: '₹' + Math.round(m.avg_win), cls: 'positive' },
+    { label: 'Avg Loss', val: '₹' + Math.round(m.avg_loss), cls: 'negative' },
+    { label: 'Expectancy', val: '₹' + m.expectancy, cls: m.expectancy >= 0 ? 'positive' : 'negative' },
+    { label: 'Win Streak', val: m.max_win_streak, cls: '' },
+    { label: 'Avg Bars Held', val: m.avg_bars_held, cls: '' },
+    { label: 'BUY Win%', val: m.buy_win_rate + '%', cls: '' },
+    { label: 'SELL Win%', val: m.sell_win_rate + '%', cls: '' },
+  ];
+
+  metricsEl.innerHTML = metrics.map(m =>
+    `<div class="bt-metric ${m.cls}"><div class="bt-m-val">${m.val}</div><div class="bt-m-lbl">${m.label}</div></div>`
+  ).join('');
+
+  // Exit reason breakdown
+  if (m.exit_reasons) {
+    const reasonHtml = Object.entries(m.exit_reasons).map(([r, c]) =>
+      `<div class="bt-metric"><div class="bt-m-val">${c}</div><div class="bt-m-lbl">${r}</div></div>`
+    ).join('');
+    metricsEl.innerHTML += reasonHtml;
+  }
+
+  // Equity curve chart
+  _renderBtEquityCurve(data.equity_curve);
+
+  // Trade log
+  const tbody = document.getElementById('btTradesBody');
+  if (data.trades && data.trades.length > 0) {
+    tbody.innerHTML = data.trades.map((t, i) => {
+      const cls = t.pnl_rupees >= 0 ? 'win' : 'danger';
+      return `<tr>
+        <td>${i + 1}</td>
+        <td>${t.direction}</td>
+        <td>${t.entry_price}</td>
+        <td>${t.exit_price || '-'}</td>
+        <td class="${cls}">${t.pnl_points}</td>
+        <td class="${cls}">₹${Math.round(t.pnl_rupees)}</td>
+        <td>${t.bars_held_final || '-'}</td>
+        <td>${t.exit_reason || '-'}</td>
+        <td>${t.quality_pct || '-'}%</td>
+      </tr>`;
+    }).join('');
+  } else {
+    tbody.innerHTML = '<tr><td colspan="9" class="oc-empty">No trades generated</td></tr>';
+  }
+}
+
+function _renderBtEquityCurve(equityCurve) {
+  const container = document.getElementById('btEquityChart');
+  if (!container || !equityCurve || equityCurve.length === 0) return;
+  container.innerHTML = '';
+
+  if (typeof LightweightCharts === 'undefined') return;
+
+  _btEquityChart = LightweightCharts.createChart(container, {
+    width: container.clientWidth,
+    height: 220,
+    layout: { background: { color: 'transparent' }, textColor: '#9ca3af', fontSize: 10 },
+    grid: { vertLines: { visible: false }, horzLines: { color: 'rgba(255,255,255,0.04)' } },
+    rightPriceScale: { borderVisible: false },
+    timeScale: { borderVisible: false, timeVisible: true },
+    crosshair: { mode: 0 },
+  });
+
+  const series = _btEquityChart.addAreaSeries({
+    topColor: 'rgba(34,197,94,0.3)',
+    bottomColor: 'rgba(34,197,94,0.02)',
+    lineColor: '#22c55e',
+    lineWidth: 2,
+  });
+
+  // Convert to time-series data
+  const chartData = [];
+  for (const pt of equityCurve) {
+    try {
+      const ts = pt.timestamp.replace(' ', 'T');
+      const d = new Date(ts);
+      if (!isNaN(d.getTime())) {
+        chartData.push({ time: Math.floor(d.getTime() / 1000), value: pt.equity });
+      }
+    } catch {}
+  }
+
+  // Deduplicate timestamps
+  const seen = new Set();
+  const deduped = chartData.filter(d => { if (seen.has(d.time)) return false; seen.add(d.time); return true; });
+  deduped.sort((a, b) => a.time - b.time);
+
+  if (deduped.length > 0) {
+    series.setData(deduped);
+    _btEquityChart.timeScale().fitContent();
+  }
+}
+
+
+// ══════════════════════════════════════════════════════════════
+// OI HEATMAP
+// ══════════════════════════════════════════════════════════════
+
+async function loadOiHeatmap() {
+  const container = document.getElementById('oiHeatmapContainer');
+  const summary = document.getElementById('oiSummary');
+  if (!container) return;
+
+  container.innerHTML = '<div style="text-align:center;padding:20px;color:var(--muted)">Loading OI data...</div>';
+
+  try {
+    const res = await fetch(`/api/oi-heatmap?symbol=${_currentSymbol}`);
+    if (!res.ok) throw new Error('Failed to load OI data');
+    const data = await res.json();
+
+    // Summary bar
+    const pcr = data.total_pcr || 0;
+    const sentiment = pcr > 1.2 ? 'bullish' : pcr < 0.8 ? 'bearish' : 'neutral';
+    const sentLabel = pcr > 1.2 ? '🟢 Bullish' : pcr < 0.8 ? '🔴 Bearish' : '🟡 Neutral';
+    summary.innerHTML = `
+      <span class="oi-tag ${sentiment}">${sentLabel} (PCR: ${pcr})</span>
+      <span style="color:var(--muted)">Max Pain: <strong style="color:var(--yellow)">${data.max_pain}</strong></span>
+      <span style="color:var(--muted)">Spot: <strong style="color:var(--text)">${data.spot}</strong></span>
+      <span style="color:var(--muted)">CE OI: <strong>${_formatLakh(data.total_ce_oi)}</strong></span>
+      <span style="color:var(--muted)">PE OI: <strong>${_formatLakh(data.total_pe_oi)}</strong></span>
+    `;
+
+    // Heatmap table
+    if (!data.strikes || data.strikes.length === 0) {
+      container.innerHTML = '<div style="text-align:center;color:var(--muted);padding:20px;">No OI data available</div>';
+      return;
+    }
+
+    let html = `<table class="oi-heatmap-table">
+      <thead>
+        <tr>
+          <th>CE OI Change</th>
+          <th>CE OI</th>
+          <th>CE IV</th>
+          <th>Strike</th>
+          <th>PE IV</th>
+          <th>PE OI</th>
+          <th>PE OI Change</th>
+          <th>PCR</th>
+        </tr>
+      </thead>
+      <tbody>`;
+
+    for (const s of data.strikes) {
+      const isAtm = s.strike === data.atm;
+      const isMaxPain = s.strike === data.max_pain;
+      const rowClass = isAtm ? 'atm-row' : '';
+      const ceChangeClass = s.ce_change > 0 ? 'up' : s.ce_change < 0 ? 'down' : '';
+      const peChangeClass = s.pe_change > 0 ? 'up' : s.pe_change < 0 ? 'down' : '';
+
+      html += `<tr class="${rowClass}">
+        <td style="position:relative">
+          <div class="oi-bar ce" style="width:${s.ce_pct}%"></div>
+          <span class="oi-cell oi-change ${ceChangeClass}">${s.ce_change > 0 ? '+' : ''}${_formatLakh(s.ce_change)}</span>
+        </td>
+        <td style="position:relative">
+          <div class="oi-bar ce" style="width:${s.ce_pct}%"></div>
+          <span class="oi-cell">${_formatLakh(s.ce_oi)}</span>
+        </td>
+        <td>${s.ce_iv}%</td>
+        <td><strong>${s.strike}</strong>${isMaxPain ? '<span class="max-pain-badge">MP</span>' : ''}${isAtm ? ' ⬤' : ''}</td>
+        <td>${s.pe_iv}%</td>
+        <td style="position:relative">
+          <div class="oi-bar pe" style="width:${s.pe_pct}%"></div>
+          <span class="oi-cell">${_formatLakh(s.pe_oi)}</span>
+        </td>
+        <td style="position:relative">
+          <div class="oi-bar pe" style="width:${s.pe_pct}%"></div>
+          <span class="oi-cell oi-change ${peChangeClass}">${s.pe_change > 0 ? '+' : ''}${_formatLakh(s.pe_change)}</span>
+        </td>
+        <td>${s.pcr}</td>
+      </tr>`;
+    }
+
+    html += '</tbody></table>';
+    container.innerHTML = html;
+
+  } catch (e) {
+    container.innerHTML = `<div style="text-align:center;color:var(--red);padding:20px;">${e.message}</div>`;
+  }
+}
+
+function _formatLakh(val) {
+  if (val === 0) return '0';
+  const abs = Math.abs(val);
+  if (abs >= 10000000) return (val / 10000000).toFixed(1) + 'Cr';
+  if (abs >= 100000) return (val / 100000).toFixed(1) + 'L';
+  if (abs >= 1000) return (val / 1000).toFixed(1) + 'K';
+  return val.toString();
+}
+
+
+// ══════════════════════════════════════════════════════════════
+// MODEL MANAGEMENT
+// ══════════════════════════════════════════════════════════════
+
+async function loadModelStatus() {
+  try {
+    const res = await fetch('/api/model/status');
+    if (!res.ok) return;
+    const data = await res.json();
+    const container = document.getElementById('modelInfo');
+    if (!container) return;
+
+    const model = data.model || {};
+    const retrain = data.retrain || {};
+    const metrics = model.metrics || {};
+
+    const cards = [
+      { label: 'Model Age', val: model.age_days !== undefined ? model.age_days + 'd' : '--', cls: model.age_days > 7 ? 'warn' : 'ok' },
+      { label: 'Size', val: model.size_kb ? model.size_kb + ' KB' : '--', cls: '' },
+      { label: 'Accuracy', val: metrics.accuracy ? (metrics.accuracy * 100).toFixed(1) + '%' : '--', cls: metrics.accuracy >= 0.55 ? 'ok' : 'warn' },
+      { label: 'Precision', val: metrics.precision ? (metrics.precision * 100).toFixed(1) + '%' : '--', cls: '' },
+      { label: 'Recall', val: metrics.recall ? (metrics.recall * 100).toFixed(1) + '%' : '--', cls: '' },
+      { label: 'F1 Score', val: metrics.f1_score ? metrics.f1_score.toFixed(4) : '--', cls: '' },
+      { label: 'Auto Retrain', val: retrain.schedule || '09:00', cls: '' },
+      { label: 'Status', val: retrain.running ? '🔄 Training...' : '✅ Ready', cls: retrain.running ? 'busy' : 'ok' },
+    ];
+
+    if (retrain.result && retrain.result.success !== undefined) {
+      cards.push({
+        label: 'Last Retrain',
+        val: retrain.result.success ? '✅ OK' : '❌ Failed',
+        cls: retrain.result.success ? 'ok' : 'warn',
+      });
+      if (retrain.result.duration) {
+        cards.push({ label: 'Duration', val: Math.round(retrain.result.duration) + 's', cls: '' });
+      }
+    }
+
+    container.innerHTML = cards.map(c =>
+      `<div class="model-card ${c.cls}"><div class="mc-val">${c.val}</div><div class="mc-lbl">${c.label}</div></div>`
+    ).join('');
+
+  } catch (e) { console.error('Model status error:', e); }
+}
+
+async function triggerRetrain() {
+  const btn = document.getElementById('retrainBtn');
+  if (!btn) return;
+  btn.disabled = true;
+  btn.textContent = '🔄 Training...';
+
+  try {
+    const res = await fetch('/api/model/retrain', { method: 'POST' });
+    const data = await res.json();
+
+    if (data.status === 'already_running') {
+      showOutcomeToast('HOLD', 'Retrain already in progress', 0);
+    } else if (data.success) {
+      alertSoundTarget();
+      showOutcomeToast('TARGET', `Retrain complete! Accuracy: ${(data.metrics.accuracy * 100).toFixed(1)}%`, 0);
+    } else {
+      alertSoundSL();
+      showOutcomeToast('SL', `Retrain failed: ${data.error || 'Unknown'}`, 0);
+    }
+
+    loadModelStatus();
+  } catch (e) {
+    alertSoundSL();
+    showOutcomeToast('SL', `Retrain error: ${e.message}`, 0);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🔄 Retrain Now';
+  }
+}
+
+async function setRetrainSchedule() {
+  const val = document.getElementById('retrainScheduleInput')?.value || '09:00';
+  try {
+    const res = await fetch('/api/model/set-schedule', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ schedule: val })
+    });
+    if (res.ok) {
+      _playBeep(600, 0.08);
+      showOutcomeToast('HOLD', `Retrain scheduled at ${val} IST`, 0);
+    }
+  } catch (e) { console.error('Set schedule fail:', e); }
+}
+
+// Boot: load model status and OI heatmap
+loadModelStatus();
+loadOiHeatmap();
+setInterval(loadModelStatus, 60000);  // refresh model status every 60s

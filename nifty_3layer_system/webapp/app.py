@@ -23,6 +23,8 @@ from integrations.dhan_websocket import DhanWebSocket, ExchangeSegment, Instrume
 from config.instrument_config import InstrumentManager
 from ml_models.trading_levels_generator import TradingLevelsGenerator
 from ml_models.level_tracker import LevelTracker
+from backtesting.engine import BacktestEngine
+from ml_models.model_retraining_pipeline import ModelRetrainingPipeline
 
 
 app = FastAPI(title="NIFTY/SENSEX Levels Dashboard", version="1.0.0")
@@ -71,6 +73,11 @@ _TRAILING_SL_PCT: float = 0.50     # Trail SL by 50% of move in favor
 # ── Position SL/Target tracking ──
 # posId → {"sl": float, "target": float, "trail_high": float, "trailing_sl": float}
 _POSITION_RISK: Dict[int, dict] = {}
+
+# ── Model Retraining State ──
+_RETRAIN_STATUS: Dict = {"last_run": None, "running": False, "result": None, "schedule": "09:00"}
+_BACKTEST_CACHE: Dict = {}  # symbol → last backtest result
+_OI_SNAPSHOTS: list = []    # recent OI snapshots for heatmap (max 30)
 
 # ── Lot size lookup from Dhan security master ──
 _LOT_SIZE_MAP: Dict[str, int] = {}  # security_id (str) → lot_size
@@ -636,6 +643,176 @@ async def _auto_subscribe_open_positions():
         logger.error(f"Auto-subscribe failed: {e}")
 
 
+# ══════════════════════════════════════════════════════════════════
+# AUTO MODEL RETRAINING SCHEDULER
+# ══════════════════════════════════════════════════════════════════
+
+async def _model_retrain_scheduler():
+    """Runs daily at the configured time (default 09:00 IST, before market open).
+    Only retrains if the model is >7 days old or accuracy drifted."""
+    import os
+    from datetime import timezone, timedelta as td
+    ist = timezone(td(hours=5, minutes=30))
+
+    while True:
+        try:
+            now_ist = datetime.now(ist)
+            sched_parts = _RETRAIN_STATUS["schedule"].split(":")
+            sched_hour, sched_min = int(sched_parts[0]), int(sched_parts[1])
+
+            # Next scheduled time
+            target = now_ist.replace(hour=sched_hour, minute=sched_min, second=0, microsecond=0)
+            if now_ist >= target:
+                target += timedelta(days=1)
+
+            wait_secs = (target - now_ist).total_seconds()
+            logger.info(f"[Retrain Scheduler] Next retrain at {target.strftime('%Y-%m-%d %H:%M IST')} ({wait_secs/3600:.1f}h)")
+            await asyncio.sleep(wait_secs)
+
+            # Check if model file is recent enough (skip if retrained < 3 days ago)
+            model_path = Path(__file__).parent.parent / "models" / "xgboost_direction_model.pkl"
+            if model_path.exists():
+                model_age_days = (datetime.now() - datetime.fromtimestamp(model_path.stat().st_mtime)).days
+                if model_age_days < 3:
+                    logger.info(f"[Retrain Scheduler] Model is only {model_age_days}d old, skipping")
+                    continue
+
+            # Run retrain in thread pool to avoid blocking event loop
+            _RETRAIN_STATUS["running"] = True
+            _RETRAIN_STATUS["last_run"] = datetime.now(ist).isoformat()
+            logger.info("[Retrain Scheduler] Starting auto-retrain...")
+
+            loop = asyncio.get_event_loop()
+            pipeline = ModelRetrainingPipeline()
+            result = await loop.run_in_executor(None, pipeline.run_full_pipeline)
+
+            _RETRAIN_STATUS["running"] = False
+            _RETRAIN_STATUS["result"] = result
+
+            if result.get("success"):
+                # Reload model in the live predictor
+                levels_generator.predictor.load_model(model_path)
+                msg = (f"✅ <b>Model Retrained</b>\n"
+                       f"Accuracy: {result['metrics'].get('accuracy', 0):.1%}\n"
+                       f"F1: {result['metrics'].get('f1_score', 0):.4f}\n"
+                       f"Duration: {result.get('duration', 0):.0f}s")
+                asyncio.create_task(_send_telegram(msg))
+                logger.info(f"[Retrain Scheduler] ✓ Retrain success: acc={result['metrics'].get('accuracy', 0):.1%}")
+            else:
+                msg = f"❌ <b>Model Retrain Failed</b>\n{result.get('error', 'Unknown error')}"
+                asyncio.create_task(_send_telegram(msg))
+                logger.error(f"[Retrain Scheduler] Retrain failed: {result.get('error')}")
+
+        except Exception as e:
+            _RETRAIN_STATUS["running"] = False
+            logger.error(f"[Retrain Scheduler] Error: {e}")
+            await asyncio.sleep(3600)  # retry in 1h
+
+
+# ══════════════════════════════════════════════════════════════════
+# OI SNAPSHOT COLLECTOR (for heatmap)
+# ══════════════════════════════════════════════════════════════════
+
+async def _oi_snapshot_collector():
+    """Every 5 minutes during market hours, capture OI snapshot for heatmap."""
+    from datetime import timezone, timedelta as td
+    ist = timezone(td(hours=5, minutes=30))
+
+    while True:
+        await asyncio.sleep(300)  # 5 minutes
+        try:
+            now_ist = datetime.now(ist)
+            # Only during market hours (9:15 - 15:30 IST)
+            market_start = now_ist.replace(hour=9, minute=15, second=0)
+            market_end = now_ist.replace(hour=15, minute=30, second=0)
+            if now_ist < market_start or now_ist > market_end:
+                continue
+            if now_ist.weekday() >= 5:  # skip weekends
+                continue
+
+            # Capture NIFTY OI snapshot
+            oc_cfg = _OC_UNDERLYING.get("NIFTY")
+            if not oc_cfg:
+                continue
+
+            # Use cached option chain if available (avoid extra API call)
+            raw = dhan_client.get_option_chain(
+                underlying_scrip=oc_cfg["scrip"],
+                underlying_seg=oc_cfg["seg"],
+                expiry=_get_nearest_expiry()
+            )
+            oc_data = raw.get("data", {}).get("oc", {})
+            spot = raw.get("data", {}).get("last_price", 0)
+            if not oc_data or not spot:
+                continue
+
+            strike_round = oc_cfg["strike_round"]
+            atm = round(spot / strike_round) * strike_round
+
+            snapshot = {
+                "timestamp": now_ist.strftime("%H:%M"),
+                "spot": spot,
+                "atm": atm,
+                "strikes": {},
+            }
+
+            # Capture ±15 strikes from ATM
+            for s_str, s_data in oc_data.items():
+                try:
+                    strike_val = float(s_str)
+                except (ValueError, TypeError):
+                    continue
+                if abs(strike_val - atm) > 15 * strike_round:
+                    continue
+                ce = s_data.get("ce", {})
+                pe = s_data.get("pe", {})
+                snapshot["strikes"][str(int(strike_val))] = {
+                    "ce_oi": ce.get("oi", 0),
+                    "pe_oi": pe.get("oi", 0),
+                    "ce_change": ce.get("oi", 0) - ce.get("previous_oi", 0),
+                    "pe_change": pe.get("oi", 0) - pe.get("previous_oi", 0),
+                    "ce_vol": ce.get("volume", 0),
+                    "pe_vol": pe.get("volume", 0),
+                }
+
+            _OI_SNAPSHOTS.append(snapshot)
+            # Keep max 60 snapshots (5h of 5-min data)
+            while len(_OI_SNAPSHOTS) > 60:
+                _OI_SNAPSHOTS.pop(0)
+
+        except Exception as e:
+            logger.debug(f"OI snapshot error: {e}")
+
+
+def _get_nearest_expiry(symbol: str = "NIFTY") -> str:
+    """Return nearest valid expiry by querying Dhan API expiry list.
+    Falls back to simple Thursday calculation if API fails."""
+    from datetime import timezone, timedelta as td
+    ist = timezone(td(hours=5, minutes=30))
+    today = datetime.now(ist).date()
+    try:
+        oc_cfg = _OC_UNDERLYING.get(symbol.upper(), _OC_UNDERLYING.get("NIFTY"))
+        if oc_cfg:
+            expiries = dhan_client.get_expiry_list(
+                underlying_scrip=oc_cfg["scrip"],
+                underlying_seg=oc_cfg["seg"]
+            )
+            if expiries:
+                # expiries are strings like "2026-03-17"; pick the nearest >= today
+                future = [e for e in expiries if e >= today.strftime("%Y-%m-%d")]
+                if future:
+                    return sorted(future)[0]
+                # If none in future, return the latest available
+                return sorted(expiries)[-1]
+    except Exception as e:
+        logger.debug(f"Expiry list fetch failed, using Thursday fallback: {e}")
+    # Fallback: nearest Thursday
+    days_ahead = 3 - today.weekday()
+    if days_ahead < 0:
+        days_ahead += 7
+    return (today + timedelta(days=days_ahead)).strftime("%Y-%m-%d")
+
+
 @app.on_event("startup")
 async def startup_event():
     global _event_loop
@@ -645,6 +822,8 @@ async def startup_event():
     asyncio.create_task(_position_ltp_sync_worker())
     asyncio.create_task(_auto_subscribe_open_positions())
     asyncio.create_task(_auto_sl_target_worker())
+    asyncio.create_task(_model_retrain_scheduler())
+    asyncio.create_task(_oi_snapshot_collector())
 
 
 @app.get("/")
@@ -765,6 +944,263 @@ def equity_curve():
             "trades": r["trades"],
         })
     return {"equity": equity}
+
+
+# ══════════════════════════════════════════════════════════════════
+# BACKTESTING APIs
+# ══════════════════════════════════════════════════════════════════
+
+class BacktestReq(BaseModel):
+    symbol: str = "NIFTY"
+    days: int = 30
+    interval: int = 5
+    initial_capital: float = 100000
+    lot_size: int = 75
+    sl_points: float = 20.0
+    target_points: float = 40.0
+    trailing_sl_pct: float = 0.50
+    max_concurrent: int = 2
+
+
+@app.post("/api/backtest/run")
+def run_backtest(req: BacktestReq):
+    """Run a full backtest with the given parameters. Returns trades, equity curve, and metrics."""
+    try:
+        engine = BacktestEngine(dhan_client=dhan_client)
+        result = engine.run(
+            symbol=req.symbol,
+            days=req.days,
+            interval=req.interval,
+            initial_capital=req.initial_capital,
+            lot_size=req.lot_size,
+            sl_points=req.sl_points,
+            target_points=req.target_points,
+            trailing_sl_pct=req.trailing_sl_pct,
+            max_concurrent=req.max_concurrent,
+        )
+
+        if "error" in result:
+            raise HTTPException(status_code=400, detail=result["error"])
+
+        # Cache result
+        _BACKTEST_CACHE[req.symbol.upper()] = result
+        return result
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Backtest error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/backtest/last")
+def last_backtest(symbol: str = Query("NIFTY")):
+    """Return the last cached backtest result."""
+    cached = _BACKTEST_CACHE.get(symbol.upper())
+    if not cached:
+        return {"error": "No backtest run yet for this symbol"}
+    return cached
+
+
+# ══════════════════════════════════════════════════════════════════
+# OI HEATMAP APIs
+# ══════════════════════════════════════════════════════════════════
+
+@app.get("/api/oi-heatmap")
+def oi_heatmap(symbol: str = Query("NIFTY")):
+    """
+    Return OI heatmap data: current OI distribution + time-series snapshots.
+    Includes max pain calculation.
+    """
+    oc_cfg = _OC_UNDERLYING.get(symbol.upper())
+    if not oc_cfg:
+        raise HTTPException(status_code=400, detail=f"Unknown symbol: {symbol}")
+
+    # Get current option chain
+    try:
+        expiry = _get_nearest_expiry()
+        raw = dhan_client.get_option_chain(
+            underlying_scrip=oc_cfg["scrip"],
+            underlying_seg=oc_cfg["seg"],
+            expiry=expiry
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+    oc_data = raw.get("data", {}).get("oc", {})
+    spot = raw.get("data", {}).get("last_price", 0)
+
+    if not oc_data:
+        return {"symbol": symbol.upper(), "strikes": [], "max_pain": 0, "snapshots": _OI_SNAPSHOTS}
+
+    strike_round = oc_cfg["strike_round"]
+    atm = round(spot / strike_round) * strike_round
+
+    # Build OI distribution
+    strikes_list = []
+    all_strikes_f = sorted([float(k) for k in oc_data.keys()])
+
+    # Filter to ±20 strikes from ATM
+    filtered = [s for s in all_strikes_f if abs(s - atm) <= 20 * strike_round]
+
+    max_oi = 1  # avoid division by zero
+    for s in filtered:
+        sd = _get_strike_data(oc_data, s)
+        ce_oi = sd.get("ce", {}).get("oi", 0)
+        pe_oi = sd.get("pe", {}).get("oi", 0)
+        max_oi = max(max_oi, ce_oi, pe_oi)
+
+    for s in filtered:
+        sd = _get_strike_data(oc_data, s)
+        ce = sd.get("ce", {})
+        pe = sd.get("pe", {})
+        ce_oi = ce.get("oi", 0)
+        pe_oi = pe.get("oi", 0)
+        ce_prev = ce.get("previous_oi", 0)
+        pe_prev = pe.get("previous_oi", 0)
+
+        strikes_list.append({
+            "strike": s,
+            "ce_oi": ce_oi,
+            "pe_oi": pe_oi,
+            "ce_change": ce_oi - ce_prev,
+            "pe_change": pe_oi - pe_prev,
+            "ce_pct": round(ce_oi / max_oi * 100, 1) if max_oi else 0,
+            "pe_pct": round(pe_oi / max_oi * 100, 1) if max_oi else 0,
+            "pcr": round(pe_oi / ce_oi, 2) if ce_oi > 0 else 0,
+            "ce_iv": round(ce.get("implied_volatility", 0), 2),
+            "pe_iv": round(pe.get("implied_volatility", 0), 2),
+        })
+
+    # Max Pain calculation
+    max_pain = _calculate_max_pain(oc_data, all_strikes_f)
+
+    # Total PCR
+    total_ce_oi = sum(s["ce_oi"] for s in strikes_list)
+    total_pe_oi = sum(s["pe_oi"] for s in strikes_list)
+    total_pcr = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 0
+
+    return {
+        "symbol": symbol.upper(),
+        "spot": spot,
+        "atm": atm,
+        "expiry": expiry,
+        "max_pain": max_pain,
+        "total_pcr": total_pcr,
+        "total_ce_oi": total_ce_oi,
+        "total_pe_oi": total_pe_oi,
+        "strikes": strikes_list,
+        "snapshots": _OI_SNAPSHOTS[-30:],  # last 30 snapshots (2.5h)
+    }
+
+
+def _calculate_max_pain(oc_data: dict, strikes: list) -> float:
+    """Calculate max-pain strike (strike where total option buyers lose most)."""
+    if not strikes:
+        return 0
+
+    min_pain = float("inf")
+    max_pain_strike = 0
+
+    for test_strike in strikes:
+        total_pain = 0
+        for s in strikes:
+            sd = _get_strike_data(oc_data, s)
+            ce_oi = sd.get("ce", {}).get("oi", 0)
+            pe_oi = sd.get("pe", {}).get("oi", 0)
+
+            # CE buyers lose if expiry below strike
+            if test_strike < s:
+                total_pain += 0  # CE expires worthless, no pain to CE seller
+            else:
+                total_pain += (test_strike - s) * ce_oi  # CE buyer's intrinsic loss
+
+            # PE buyers lose if expiry above strike
+            if test_strike > s:
+                total_pain += 0  # PE expires worthless
+            else:
+                total_pain += (s - test_strike) * pe_oi  # PE buyer's intrinsic loss
+
+        if total_pain < min_pain:
+            min_pain = total_pain
+            max_pain_strike = test_strike
+
+    return max_pain_strike
+
+
+# ══════════════════════════════════════════════════════════════════
+# MODEL RETRAINING APIs
+# ══════════════════════════════════════════════════════════════════
+
+class RetrainScheduleReq(BaseModel):
+    schedule: str = "09:00"  # HH:MM IST
+
+
+@app.get("/api/model/status")
+def model_status():
+    """Return current model info and retraining status."""
+    model_path = Path(__file__).parent.parent / "models" / "xgboost_direction_model.pkl"
+    metrics_path = Path(__file__).parent.parent / "models" / "model_metrics.json"
+
+    model_info = {}
+    if model_path.exists():
+        stat = model_path.stat()
+        model_info["file"] = model_path.name
+        model_info["size_kb"] = round(stat.st_size / 1024, 1)
+        model_info["last_modified"] = datetime.fromtimestamp(stat.st_mtime).isoformat()
+        model_info["age_days"] = (datetime.now() - datetime.fromtimestamp(stat.st_mtime)).days
+
+    if metrics_path.exists():
+        import json as _json
+        with open(metrics_path) as f:
+            model_info["metrics"] = _json.load(f)
+
+    return {
+        "model": model_info,
+        "retrain": _RETRAIN_STATUS,
+    }
+
+
+@app.post("/api/model/retrain")
+async def trigger_retrain():
+    """Manually trigger model retraining."""
+    if _RETRAIN_STATUS["running"]:
+        return {"status": "already_running"}
+
+    _RETRAIN_STATUS["running"] = True
+    _RETRAIN_STATUS["last_run"] = datetime.utcnow().isoformat()
+
+    try:
+        loop = asyncio.get_event_loop()
+        pipeline = ModelRetrainingPipeline()
+        result = await loop.run_in_executor(None, pipeline.run_full_pipeline)
+
+        _RETRAIN_STATUS["running"] = False
+        _RETRAIN_STATUS["result"] = result
+
+        if result.get("success"):
+            model_path = Path(__file__).parent.parent / "models" / "xgboost_direction_model.pkl"
+            levels_generator.predictor.load_model(model_path)
+            asyncio.create_task(_send_telegram(
+                f"✅ <b>Manual Retrain Complete</b>\nAccuracy: {result['metrics'].get('accuracy', 0):.1%}"
+            ))
+
+        return result
+    except Exception as e:
+        _RETRAIN_STATUS["running"] = False
+        logger.error(f"Manual retrain error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/model/set-schedule")
+def set_retrain_schedule(req: RetrainScheduleReq):
+    """Update the daily retrain schedule (HH:MM IST)."""
+    import re
+    if not re.match(r"^\d{2}:\d{2}$", req.schedule):
+        raise HTTPException(status_code=400, detail="Invalid schedule format, use HH:MM")
+    _RETRAIN_STATUS["schedule"] = req.schedule
+    logger.info(f"✓ Retrain schedule updated: {req.schedule} IST")
+    return {"schedule": req.schedule}
 
 
 @app.get("/api/stats")

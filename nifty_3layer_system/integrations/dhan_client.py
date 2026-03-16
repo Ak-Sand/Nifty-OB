@@ -269,7 +269,11 @@ class DhanAPIClient:
         cache_key = f"candles_{security_id}_{interval}_{days}"
         cached = self._get_cache(cache_key)
         if cached:
-            return pd.DataFrame(cached)
+            df_cached = pd.DataFrame(cached)
+            if 'timestamp' in df_cached.columns:
+                df_cached['timestamp'] = pd.to_datetime(df_cached['timestamp'])
+                df_cached.set_index('timestamp', inplace=True)
+            return df_cached
         
         logger.info(f"Fetching {interval}m candles | {security_id} | {days}d")
         
@@ -299,7 +303,7 @@ class DhanAPIClient:
                 df.set_index('timestamp', inplace=True)
                 df.sort_index(inplace=True)
                 
-                self._set_cache(cache_key, df.to_dict(orient='list'))
+                self._set_cache(cache_key, df.reset_index().to_dict(orient='list'))
                 logger.info(f"✓ Fetched {len(df)} candles")
                 
                 return df

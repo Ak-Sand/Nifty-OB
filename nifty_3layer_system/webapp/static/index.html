@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NIFTY/SENSEX Levels Dashboard</title>
-  <link rel="stylesheet" href="/static/styles.css?v=37" />
+  <link rel="stylesheet" href="/static/styles.css?v=38" />
   <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -255,8 +255,62 @@
         <div id="equityCurveChart" class="equity-chart-container"></div>
       </div>
     </section>
+
+    <!-- ══ BACKTESTING SECTION ══ -->
+    <section class="panel backtest-section" id="backtestSection">
+      <div class="panel-header">
+        <h3>🔬 Backtesting Engine</h3>
+        <div class="bt-controls">
+          <label>Days: <input type="number" id="btDays" value="30" min="5" max="90" class="bt-input" /></label>
+          <label>SL pts: <input type="number" id="btSL" value="20" min="1" max="100" step="1" class="bt-input" /></label>
+          <label>Target pts: <input type="number" id="btTarget" value="40" min="1" max="200" step="1" class="bt-input" /></label>
+          <label>Trail %: <input type="number" id="btTrail" value="50" min="0" max="100" step="5" class="bt-input" /></label>
+          <label>Lots: <input type="number" id="btLots" value="75" min="1" max="500" class="bt-input" /></label>
+          <button id="runBacktestBtn" class="action-btn" onclick="runBacktest()">▶ Run Backtest</button>
+        </div>
+      </div>
+      <div id="btStatus" class="bt-status" style="display:none;"></div>
+      <div class="bt-results" id="btResults" style="display:none;">
+        <div class="bt-metrics-grid" id="btMetrics"></div>
+        <div id="btEquityChart" class="bt-equity-chart"></div>
+        <div class="bt-trades-wrap">
+          <table class="stats-trades-table">
+            <thead>
+              <tr><th>#</th><th>Dir</th><th>Entry</th><th>Exit</th><th>P&L pts</th><th>P&L ₹</th><th>Bars</th><th>Exit Reason</th><th>Quality</th></tr>
+            </thead>
+            <tbody id="btTradesBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ══ OI HEATMAP SECTION ══ -->
+    <section class="panel oi-section" id="oiSection">
+      <div class="panel-header">
+        <h3>🔥 OI Heatmap</h3>
+        <button class="action-btn small-btn" onclick="loadOiHeatmap()">Refresh</button>
+      </div>
+      <div class="oi-summary" id="oiSummary"></div>
+      <div class="oi-heatmap-container" id="oiHeatmapContainer"></div>
+    </section>
+
+    <!-- ══ MODEL MANAGEMENT SECTION ══ -->
+    <section class="panel model-section" id="modelSection">
+      <div class="panel-header">
+        <h3>🤖 ML Model</h3>
+        <div class="model-controls">
+          <button class="action-btn" id="retrainBtn" onclick="triggerRetrain()">🔄 Retrain Now</button>
+          <label>Schedule:
+            <input type="text" id="retrainScheduleInput" value="09:00" class="bt-input" style="width:60px" />
+          </label>
+          <button class="small-btn" onclick="setRetrainSchedule()">Set</button>
+        </div>
+      </div>
+      <div class="model-info" id="modelInfo"></div>
+    </section>
+
   </div>
 
-  <script src="/static/app.js?v=37"></script>
+  <script src="/static/app.js?v=38"></script>
 </body>
 </html>
