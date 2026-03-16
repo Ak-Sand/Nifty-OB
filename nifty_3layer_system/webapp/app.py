@@ -279,13 +279,15 @@ async def _subscribe_option_strikes(symbol: str, ws_strikes: list, all_strikes: 
         except Exception as e:
             logger.error(f"Failed to unsubscribe old options: {e}")
 
-    # Preserve metadata for position contracts
+    # Preserve metadata and LTP cache for position contracts
     kept_meta = {k: v for k, v in _oc_sec_id_meta.items() if k in position_sec_ids}
+    kept_ltp = {k: v for k, v in OPTION_LTP_CACHE.items() if k in position_sec_ids}
     _oc_subscribed_ids.clear()
     _oc_sec_id_meta.clear()
     _oc_sec_id_meta.update(kept_meta)
     _oc_subscribed_ids.update(position_sec_ids)
     OPTION_LTP_CACHE.clear()
+    OPTION_LTP_CACHE.update(kept_ltp)  # Restore position LTPs — never lose live prices
 
     # Build new instrument list from WS-range strikes
     new_instruments = []
@@ -329,16 +331,19 @@ async def _option_subscription_worker():
 
 
 async def _broadcast_option_tick(payload: dict):
-    """Broadcast option tick to all connected option-stream clients."""
+    """Broadcast option tick to all connected option-stream clients (concurrent)."""
     if not _oc_ws_clients:
         return
     msg = json.dumps(payload)
     dead = []
-    for ws in _oc_ws_clients:
+
+    async def _send(ws):
         try:
             await ws.send_text(msg)
         except Exception:
             dead.append(ws)
+
+    await asyncio.gather(*[_send(ws) for ws in list(_oc_ws_clients)])
     for ws in dead:
         _oc_ws_clients.discard(ws)
 
@@ -360,10 +365,10 @@ async def ws_option_stream(websocket: WebSocket):
 
 
 async def _position_ltp_sync_worker():
-    """Periodically sync OPTION_LTP_CACHE → DB for open positions (every 5s)."""
+    """Periodically sync OPTION_LTP_CACHE → DB for open positions (every 2s)."""
     import sqlite3 as _sq
     while True:
-        await asyncio.sleep(5)
+        await asyncio.sleep(2)
         if not OPTION_LTP_CACHE:
             continue
         try:
@@ -391,6 +396,52 @@ async def _position_ltp_sync_worker():
             logger.debug(f"Position LTP sync error: {e}")
 
 
+async def _auto_subscribe_open_positions():
+    """On startup, auto-subscribe to WS for all open position security IDs.
+    Waits for Dhan WS to connect first, then subscribes without needing option chain tab."""
+    import sqlite3 as _sq
+    # Wait for Dhan WS to be ready (max 30s)
+    for _ in range(60):
+        if _dhan_ws and _dhan_ws.is_connected:
+            break
+        await asyncio.sleep(0.5)
+    else:
+        logger.warning("Auto-subscribe: Dhan WS not ready after 30s, skipping")
+        return
+
+    try:
+        conn = _sq.connect("data/trading_metrics.db")
+        conn.row_factory = _sq.Row
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT DISTINCT security_id, strike, option_type, symbol
+            FROM option_positions
+            WHERE status = 'OPEN' AND security_id > 0
+        """)
+        rows = cur.fetchall()
+        conn.close()
+
+        if not rows:
+            logger.info("Auto-subscribe: No open positions to subscribe")
+            return
+
+        instruments = []
+        for r in rows:
+            sec_id = str(r["security_id"])
+            symbol = r["symbol"].upper()
+            exc_seg = "NSE_FNO" if symbol in ("NIFTY", "BANKNIFTY") else "BSE_FNO"
+            _oc_sec_id_meta[sec_id] = {"strike": r["strike"], "type": r["option_type"], "symbol": symbol}
+            _oc_subscribed_ids.add(sec_id)
+            instruments.append({"exchange_segment": exc_seg, "security_id": sec_id})
+
+        if instruments:
+            await _dhan_ws.subscribe_batch_ticker(instruments)
+            logger.info(f"✓ Auto-subscribed to {len(instruments)} open position contracts on startup")
+
+    except Exception as e:
+        logger.error(f"Auto-subscribe failed: {e}")
+
+
 @app.on_event("startup")
 async def startup_event():
     global _event_loop
@@ -398,6 +449,7 @@ async def startup_event():
     asyncio.create_task(_start_dhan_stream())
     asyncio.create_task(_option_subscription_worker())
     asyncio.create_task(_position_ltp_sync_worker())
+    asyncio.create_task(_auto_subscribe_open_positions())
 
 
 @app.get("/")
@@ -953,7 +1005,8 @@ def option_chain(symbol: str = Query("NIFTY"), expiry: str = Query(...)):
             "pcr": round(pe_oi / ce_oi, 2) if ce_oi > 0 else 0,
         })
 
-    _update_position_ltps(symbol.upper(), strikes_out)
+    # Position LTPs are now handled by _position_ltp_sync_worker via OPTION_LTP_CACHE
+    # No need for redundant DB round-trip here
 
     # WS subscription: near-ATM strikes + open positions (not all 265+ strikes)
     atm_idx = next((i for i, st in enumerate(strikes_out) if st["strike"] == atm_strike), len(strikes_out) // 2)
@@ -1103,6 +1156,21 @@ def enter_position(req: EnterPositionReq):
     conn.close()
 
     logger.info(f"✓ Position ENTERED: {req.option_type} {req.strike} @ {req.entry_ltp} x{req.num_lots} lots (size:{req.lot_size}) | ID:{pos_id}")
+
+    # Ensure this position's security_id is subscribed on Dhan WS for live ticks
+    sec_id = str(req.security_id)
+    if sec_id and sec_id != "0" and sec_id not in _oc_subscribed_ids:
+        exc_seg = "NSE_FNO" if req.symbol.upper() in ("NIFTY", "BANKNIFTY") else "BSE_FNO"
+        _oc_sec_id_meta[sec_id] = {"strike": req.strike, "type": req.option_type.upper(), "symbol": req.symbol.upper()}
+        _oc_subscribed_ids.add(sec_id)
+        OPTION_LTP_CACHE[sec_id] = req.entry_ltp  # Seed cache with entry price
+        if _dhan_ws and _dhan_ws.is_connected and _event_loop:
+            asyncio.run_coroutine_threadsafe(
+                _dhan_ws.subscribe_batch_ticker([{"exchange_segment": exc_seg, "security_id": sec_id}]),
+                _event_loop
+            )
+            logger.info(f"  → Auto-subscribed security {sec_id} to WS on entry")
+
     return {"id": pos_id, "status": "OPEN", "lot_size": req.lot_size, "num_lots": req.num_lots, "message": f"{req.option_type} {req.strike} entered @ {req.entry_ltp} x{req.num_lots}"}
 
 

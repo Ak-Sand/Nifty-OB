@@ -850,6 +850,7 @@ async function loadOptionChain(symbol, expiry) {
     if (!res.ok) throw new Error(res.status);
     const data = await res.json();
     ocData = data;
+    ocData._strikeMap = null; // Invalidate — rebuilt on next tick
     renderOptionChain(data);
   } catch (e) {
     console.error('loadOptionChain fail:', e);
@@ -1116,6 +1117,21 @@ async function exitPosition(posId) {
   }
 }
 
+// ── Get freshest LTP for a position (DOM > in-memory > null) ──
+function _getFreshestLtp(pos) {
+  // Try reading from option chain DOM cell (updated on every WS tick)
+  if (pos.security_id) {
+    const cell = document.querySelector(`td[data-secid="${pos.security_id}"]`);
+    if (cell) {
+      const ltpSpan = cell.querySelector('.oc-ltp');
+      const domLtp = parseFloat(ltpSpan?.textContent);
+      if (domLtp && domLtp > 0) return domLtp;
+    }
+  }
+  // Fallback to in-memory position cache
+  return pos.current_ltp || null;
+}
+
 // ── Per-position lot controls ──
 function posLotAdj(posId, delta) {
   const el = document.getElementById(`posLot_${posId}`);
@@ -1153,7 +1169,8 @@ async function posExit(posId) {
   const qty = el ? parseInt(el.textContent) || 1 : 1;
   const pos = activePositions[posId];
   if (!pos) return;
-  const liveLtp = pos.current_ltp || null;
+  // Get freshest LTP: DOM cell > in-memory > null (server will use OPTION_LTP_CACHE)
+  const liveLtp = _getFreshestLtp(pos) || null;
   const totalLots = pos.num_lots || 1;
   const exitQty = qty >= totalLots ? 0 : qty;
   try {
@@ -1181,7 +1198,7 @@ async function posExit(posId) {
 async function posExitAll(posId) {
   const pos = activePositions[posId];
   if (!pos) return;
-  const liveLtp = pos.current_ltp || null;
+  const liveLtp = _getFreshestLtp(pos) || null;
   try {
     const res = await fetch('/api/exit-position', {
       method: 'POST',
@@ -1208,9 +1225,18 @@ async function loadPositions() {
     const data = await res.json();
     const positions = data.positions || [];
 
-    // Update activePositions map
-    activePositions = {};
-    positions.forEach(p => { activePositions[p.id] = p; });
+    // Merge DB data into activePositions, preserving live WS prices
+    const newMap = {};
+    positions.forEach(p => {
+      const existing = activePositions[p.id];
+      if (existing && existing.current_ltp && existing.current_ltp !== existing.entry_ltp) {
+        // Keep live WS LTP and P&L if fresher than DB
+        p.current_ltp = existing.current_ltp;
+        p.pnl = (p.current_ltp - p.entry_ltp) * (p.lot_size || 1);
+      }
+      newMap[p.id] = p;
+    });
+    activePositions = newMap;
 
     posCountBadge.textContent = positions.length;
 
@@ -1309,7 +1335,12 @@ function updateOptionLtp(securityId, ltp, strike, optionType) {
 
   // Update cached ocData so full re-renders use fresh values
   if (ocData && ocData.strikes) {
-    const sd = ocData.strikes.find(st => st.strike === strike);
+    // Use Map for O(1) lookup if available
+    if (!ocData._strikeMap) {
+      ocData._strikeMap = new Map();
+      ocData.strikes.forEach(st => ocData._strikeMap.set(st.strike, st));
+    }
+    const sd = ocData._strikeMap.get(strike);
     if (sd) {
       if (optionType === 'CE') sd.ce_ltp = ltp;
       else sd.pe_ltp = ltp;
@@ -1334,7 +1365,7 @@ function _schedulePositionRefresh() {
   setTimeout(() => {
     _posRenderPending = false;
     _renderPositionsFromCache();
-  }, 500);
+  }, 200);
 }
 
 function _renderPositionsFromCache() {
@@ -1386,8 +1417,9 @@ function _renderPositionsFromCache() {
   totalPosPnlEl.className = `positions-total-val ${totalPnl >= 0 ? 'profit' : 'loss'}`;
 }
 
-// Always poll positions every 5s so P&L stays fresh (DB is synced by backend every 5s)
-setInterval(() => { loadPositions(); }, 5000);
+// Poll positions every 10s for structural changes (new/closed positions, lot changes)
+// P&L updates are real-time via WS ticks, so this doesn't need to be frequent
+setInterval(() => { loadPositions(); }, 10000);
 
 // Auto-refresh option chain every 30s when options tab is active
 setInterval(() => {
