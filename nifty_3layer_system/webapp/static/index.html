@@ -30,6 +30,11 @@
         </div>
       </div>
       <div class="header-right">
+        <div class="price-change-box" id="priceChangeBox">
+          <span class="pc-ltp" id="headerLtp">--</span>
+          <span class="pc-change" id="headerChange">--</span>
+          <span class="pc-pct" id="headerChangePct">(--)</span>
+        </div>
         <span id="lastUpdated" class="header-time">--</span>
       </div>
     </header>
@@ -109,6 +114,11 @@
           <div><span class="dot entry"></span> ENTRY</div>
           <div><span class="dot target"></span> TARGET</div>
           <div><span class="dot sl"></span> STOPLOSS</div>
+          <span class="legend-sep">|</span>
+          <label class="ind-toggle"><input type="checkbox" id="togEma" checked /><span class="dot ema-dot"></span> EMA</label>
+          <label class="ind-toggle"><input type="checkbox" id="togCpr" checked /><span class="dot cpr-dot"></span> CPR</label>
+          <label class="ind-toggle"><input type="checkbox" id="togSR" checked /><span class="dot sr-dot"></span> S/R</label>
+          <label class="ind-toggle"><input type="checkbox" id="togPrevDay" checked /><span class="dot prev-dot"></span> Prev Day</label>
         </div>
       </section>
 

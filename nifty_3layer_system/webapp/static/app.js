@@ -48,6 +48,13 @@ let autoRefreshInterval = null;
 let resizeObserver = null;
 let activeHistoryId = null;    // currently selected history item
 
+// ── Indicator overlay state ──
+let emaSeries = {};              // { ema_20: LineSeries, ema_50: LineSeries, ema_200: LineSeries }
+let cprLines = [];               // price lines for CPR (pivot, TC, BC)
+let srLines = [];                // price lines for S/R (S1-S3, R1-R3)
+let prevDayLines = [];           // price lines for prev day high/low
+let cachedMarketInfo = null;     // cached /api/market-info response
+
 const IST_OFFSET = 19800;           // 5h30m in seconds
 const LEVEL_VALIDITY_MS = 15 * 60 * 1000;
 
@@ -118,6 +125,11 @@ function _scrollToToday(candles) {
 // ══════════════════════════════════════════════════════════════════
 function destroyChart() {
   if (resizeObserver) { resizeObserver.disconnect(); resizeObserver = null; }
+  // Clear indicator overlays (they belong to the chart instance)
+  emaSeries = {};
+  cprLines = [];
+  srLines = [];
+  prevDayLines = [];
   if (chart) { chart.remove(); chart = null; }
   candleSeries = null;
   priceLines = [];
@@ -218,6 +230,167 @@ function setPriceLines(levels) {
 }
 
 // ══════════════════════════════════════════════════════════════════
+// INDICATOR OVERLAYS – EMA / CPR / S-R / Prev Day
+// ══════════════════════════════════════════════════════════════════
+const EMA_COLORS = { ema_20: '#facc15', ema_50: '#38bdf8', ema_200: '#e879f9' };
+
+function _isToggleOn(id) { const el = document.getElementById(id); return el ? el.checked : true; }
+
+// ── Fetch market-info and draw everything ──
+async function fetchMarketInfo(symbol) {
+  try {
+    const res = await fetch(`/api/market-info?symbol=${symbol}&interval=${activeInterval}&days=5`);
+    if (!res.ok) return;
+    cachedMarketInfo = await res.json();
+    updatePriceChangeDisplay(cachedMarketInfo);
+    drawAllIndicators(cachedMarketInfo);
+  } catch (e) { console.error('market-info fail:', e); }
+}
+
+// ── Price change display (header) ──
+function updatePriceChangeDisplay(info) {
+  const box = document.getElementById('priceChangeBox');
+  const ltp = document.getElementById('headerLtp');
+  const chg = document.getElementById('headerChange');
+  const pct = document.getElementById('headerChangePct');
+  if (!box) return;
+
+  const price = info.current_price;
+  const changePts = info.day_change_pts;
+  const changePct = info.day_change_pct;
+
+  if (price != null && Number.isFinite(price)) {
+    ltp.textContent = price.toFixed(2);
+  }
+  if (changePts != null && Number.isFinite(changePts)) {
+    const sign = changePts >= 0 ? '+' : '';
+    chg.textContent = `${sign}${changePts.toFixed(2)}`;
+    pct.textContent = `(${sign}${changePct.toFixed(2)}%)`;
+    box.classList.remove('positive', 'negative');
+    box.classList.add(changePts >= 0 ? 'positive' : 'negative');
+  }
+}
+
+// ── Draw all indicators based on toggle state ──
+function drawAllIndicators(info) {
+  if (!info) return;
+  clearIndicators();
+  if (_isToggleOn('togEma'))     drawEmaLines(info.ema_lines);
+  if (_isToggleOn('togCpr'))     drawCprLines(info.cpr);
+  if (_isToggleOn('togSR'))      drawSrLines(info.cpr);
+  if (_isToggleOn('togPrevDay')) drawPrevDayLines(info);
+}
+
+// ── Clear all indicator overlays ──
+function clearIndicators() {
+  // Remove EMA line series
+  Object.values(emaSeries).forEach(s => { try { chart.removeSeries(s); } catch {} });
+  emaSeries = {};
+  // Remove CPR price lines
+  cprLines.forEach(l => { try { candleSeries.removePriceLine(l); } catch {} });
+  cprLines = [];
+  // Remove S/R price lines
+  srLines.forEach(l => { try { candleSeries.removePriceLine(l); } catch {} });
+  srLines = [];
+  // Remove prev day lines
+  prevDayLines.forEach(l => { try { candleSeries.removePriceLine(l); } catch {} });
+  prevDayLines = [];
+}
+
+// ── EMA lines (20, 50, 200) ──
+function drawEmaLines(emaLinesData) {
+  if (!chart || !isChartReady || !emaLinesData) return;
+  Object.entries(EMA_COLORS).forEach(([key, color]) => {
+    const points = emaLinesData[key];
+    if (!points || !points.length) return;
+    try {
+      const series = chart.addLineSeries({
+        color: color,
+        lineWidth: 1,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        crosshairMarkerVisible: false,
+      });
+      const data = points
+        .filter(p => p && Number.isFinite(p.time) && Number.isFinite(p.value))
+        .map(p => ({ time: p.time, value: p.value }))
+        .sort((a, b) => a.time - b.time);
+      if (data.length) {
+        series.setData(data);
+        emaSeries[key] = series;
+      }
+    } catch (e) { console.error(`EMA ${key} draw fail:`, e); }
+  });
+}
+
+// ── CPR lines (Pivot, TC, BC) ──
+function drawCprLines(cpr) {
+  if (!candleSeries || !isChartReady || !cpr) return;
+  const lines = [
+    { price: cpr.pivot, title: 'Pivot', color: '#f472b6', style: 0 },
+    { price: cpr.tc,    title: 'TC',    color: '#fb923c', style: 2 },
+    { price: cpr.bc,    title: 'BC',    color: '#fb923c', style: 2 },
+  ];
+  lines.forEach(l => {
+    if (!Number.isFinite(l.price)) return;
+    try {
+      cprLines.push(candleSeries.createPriceLine({
+        price: l.price, color: l.color, lineWidth: 1, lineStyle: l.style,
+        axisLabelVisible: true, title: l.title,
+      }));
+    } catch {}
+  });
+}
+
+// ── S/R lines (S1-S3, R1-R3) ──
+function drawSrLines(cpr) {
+  if (!candleSeries || !isChartReady || !cpr) return;
+  const lines = [
+    { price: cpr.r3, title: 'R3', color: '#ef4444' },
+    { price: cpr.r2, title: 'R2', color: '#f87171' },
+    { price: cpr.r1, title: 'R1', color: '#fca5a5' },
+    { price: cpr.s1, title: 'S1', color: '#86efac' },
+    { price: cpr.s2, title: 'S2', color: '#4ade80' },
+    { price: cpr.s3, title: 'S3', color: '#22c55e' },
+  ];
+  lines.forEach(l => {
+    if (!Number.isFinite(l.price)) return;
+    try {
+      srLines.push(candleSeries.createPriceLine({
+        price: l.price, color: l.color, lineWidth: 1, lineStyle: 2,
+        axisLabelVisible: true, title: l.title,
+      }));
+    } catch {}
+  });
+}
+
+// ── Previous day High / Low ──
+function drawPrevDayLines(info) {
+  if (!candleSeries || !isChartReady) return;
+  const lines = [
+    { price: info.prev_day_high, title: 'PDH', color: '#a3e635' },
+    { price: info.prev_day_low,  title: 'PDL', color: '#a3e635' },
+  ];
+  lines.forEach(l => {
+    if (!Number.isFinite(l.price)) return;
+    try {
+      prevDayLines.push(candleSeries.createPriceLine({
+        price: l.price, color: l.color, lineWidth: 1, lineStyle: 1,
+        axisLabelVisible: true, title: l.title,
+      }));
+    } catch {}
+  });
+}
+
+// ── Wire up indicator toggle checkboxes ──
+['togEma', 'togCpr', 'togSR', 'togPrevDay'].forEach(id => {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener('change', () => {
+    if (cachedMarketInfo) drawAllIndicators(cachedMarketInfo);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════
 // LEVELS CARD
 // ══════════════════════════════════════════════════════════════════
 function updateLevelsCard(levels) {
@@ -311,6 +484,21 @@ function connectStream(symbol) {
       if (ocSpotPrice) ocSpotPrice.textContent = `Spot: ${ltp.toFixed(2)}`;
       const inlineSpot = document.getElementById('ocSpotInline');
       if (inlineSpot) inlineSpot.textContent = ltp.toFixed(2);
+
+      // Update header LTP & day change in real-time
+      const hdrLtp = document.getElementById('headerLtp');
+      if (hdrLtp) hdrLtp.textContent = ltp.toFixed(2);
+      if (cachedMarketInfo && Number.isFinite(cachedMarketInfo.prev_day_close)) {
+        const chgPts = ltp - cachedMarketInfo.prev_day_close;
+        const chgPct = (chgPts / cachedMarketInfo.prev_day_close) * 100;
+        const sign = chgPts >= 0 ? '+' : '';
+        const hdrChg = document.getElementById('headerChange');
+        const hdrPct = document.getElementById('headerChangePct');
+        const box = document.getElementById('priceChangeBox');
+        if (hdrChg) hdrChg.textContent = `${sign}${chgPts.toFixed(2)}`;
+        if (hdrPct) hdrPct.textContent = `(${sign}${chgPct.toFixed(2)}%)`;
+        if (box) { box.classList.remove('positive','negative'); box.classList.add(chgPts >= 0 ? 'positive' : 'negative'); }
+      }
 
       // Chart guards
       if (!lastCandle || !candleSeries || !isChartReady) return;
@@ -409,6 +597,9 @@ async function loadData(symbol) {
     });
 
     setStatus(`🟢 LIVE | ${symbol} | ${candles.length} candles`);
+
+    // Fetch market info & draw indicators after candle data is set
+    fetchMarketInfo(symbol);
   } catch (e) {
     console.error('loadData fail:', e);
     setStatus(`✗ ${e.message}`);

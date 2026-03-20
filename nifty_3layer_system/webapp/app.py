@@ -1489,6 +1489,113 @@ def candles(
     return {"symbol": symbol.upper(), "interval": interval, "last_price": last_price, "candles": data}
 
 
+@app.get("/api/market-info")
+def market_info(
+    symbol: str = Query("NIFTY"),
+    interval: int = Query(5, ge=1, le=60),
+    days: int = Query(5, ge=1, le=90),
+):
+    """
+    Return previous day close, day change, CPR/pivot levels, and EMA values
+    for chart overlay display (like brokerage apps).
+    """
+    instrument = InstrumentManager.get_instrument(symbol)
+    if not instrument:
+        raise HTTPException(status_code=400, detail=f"Unknown symbol: {symbol}")
+
+    df = dhan_client.get_historical_candles(
+        security_id=instrument.security_id,
+        exchange_segment=instrument.exchange_segment,
+        instrument=instrument.instrument_type,
+        interval=interval,
+        days=days,
+    )
+    df = _normalize_time_index(df, interval)
+    if len(df) < 20:
+        return {"symbol": symbol.upper(), "error": "Not enough data"}
+
+    current_price = float(df["close"].iloc[-1])
+
+    # ── Previous day close ──
+    if isinstance(df.index, pd.DatetimeIndex):
+        day_col = df.index.date
+    else:
+        day_col = pd.to_datetime(df.index).date
+    day_s = pd.Series(day_col, index=df.index)
+    daily_agg = df.groupby(day_s).agg({"high": "max", "low": "min", "close": "last", "open": "first"})
+
+    prev_day_close = None
+    prev_day_high = None
+    prev_day_low = None
+    prev_day_open = None
+    day_change_pts = None
+    day_change_pct = None
+
+    if len(daily_agg) >= 2:
+        prev_row = daily_agg.iloc[-2]
+        prev_day_close = round(float(prev_row["close"]), 2)
+        prev_day_high = round(float(prev_row["high"]), 2)
+        prev_day_low = round(float(prev_row["low"]), 2)
+        prev_day_open = round(float(prev_row["open"]), 2)
+        day_change_pts = round(current_price - prev_day_close, 2)
+        day_change_pct = round((day_change_pts / prev_day_close) * 100, 2)
+
+    # ── CPR + Pivot Levels (from previous day HLC) ──
+    cpr_data = {}
+    if prev_day_close is not None:
+        ph, pl, pc = prev_day_high, prev_day_low, prev_day_close
+        pivot = round((ph + pl + pc) / 3, 2)
+        bc = round((ph + pl) / 2, 2)
+        tc = round(2 * pivot - bc, 2)
+
+        s1 = round(2 * pivot - ph, 2)
+        s2 = round(pivot - (ph - pl), 2)
+        s3 = round(pl - 2 * (ph - pivot), 2)
+        r1 = round(2 * pivot - pl, 2)
+        r2 = round(pivot + (ph - pl), 2)
+        r3 = round(ph + 2 * (pivot - pl), 2)
+
+        cpr_data = {
+            "pivot": pivot, "tc": tc, "bc": bc,
+            "s1": s1, "s2": s2, "s3": s3,
+            "r1": r1, "r2": r2, "r3": r3,
+        }
+
+    # ── EMA values (latest) ──
+    from indicators.technical import TechnicalIndicators
+    ti = TechnicalIndicators()
+    ema_data = {}
+    for period in [5, 12, 20, 50, 100, 200]:
+        ema_series = ti.calculate_ema(df["close"], period=period)
+        if len(ema_series.dropna()) > 0:
+            ema_data[f"ema_{period}"] = round(float(ema_series.iloc[-1]), 2)
+
+    # ── EMA line series for chart (last N candles) ──
+    ema_lines = {}
+    for period in [20, 50, 200]:
+        ema_s = ti.calculate_ema(df["close"], period=period).dropna()
+        if len(ema_s) > 0:
+            pts = []
+            for ts, val in ema_s.items():
+                t = int(ts.timestamp()) if hasattr(ts, "timestamp") else int(pd.Timestamp(ts).timestamp())
+                pts.append({"time": t + 19800, "value": round(float(val), 2)})  # IST offset
+            ema_lines[f"ema_{period}"] = pts
+
+    return {
+        "symbol": symbol.upper(),
+        "current_price": current_price,
+        "prev_day_close": prev_day_close,
+        "prev_day_high": prev_day_high,
+        "prev_day_low": prev_day_low,
+        "prev_day_open": prev_day_open,
+        "day_change_pts": day_change_pts,
+        "day_change_pct": day_change_pct,
+        "cpr": cpr_data,
+        "ema": ema_data,
+        "ema_lines": ema_lines,
+    }
+
+
 @app.get("/api/cached-levels")
 def cached_levels(symbol: str = Query("NIFTY")):
     """Return already-generated levels from cache without regenerating.

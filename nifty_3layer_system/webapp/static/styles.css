@@ -91,7 +91,42 @@ body {
 .header-right {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 14px;
+}
+
+/* ── Price Change Box (brokerage-style) ── */
+.price-change-box {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 14px;
+  border-radius: 10px;
+  background: rgba(255,255,255,0.04);
+  white-space: nowrap;
+}
+.pc-ltp {
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: 0.3px;
+}
+.pc-change, .pc-pct {
+  font-size: 13px;
+  font-weight: 600;
+}
+.price-change-box.positive .pc-change,
+.price-change-box.positive .pc-pct {
+  color: var(--green);
+}
+.price-change-box.negative .pc-change,
+.price-change-box.negative .pc-pct {
+  color: var(--red);
+}
+.price-change-box.positive {
+  border: 1px solid rgba(16,185,129,0.25);
+}
+.price-change-box.negative {
+  border: 1px solid rgba(239,68,68,0.25);
 }
 
 .header-time {
@@ -210,6 +245,33 @@ body {
 .dot.entry  { background: #38bdf8; }
 .dot.target { background: var(--yellow); }
 .dot.sl     { background: #a78bfa; }
+.dot.ema-dot  { background: #facc15; }
+.dot.cpr-dot  { background: #f472b6; }
+.dot.sr-dot   { background: #60a5fa; }
+.dot.prev-dot { background: #a3e635; }
+
+.legend-sep {
+  color: rgba(255,255,255,0.15);
+  margin: 0 2px;
+  user-select: none;
+}
+
+.ind-toggle {
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  user-select: none;
+  transition: opacity 0.2s;
+}
+.ind-toggle input[type="checkbox"] {
+  display: none;
+}
+.ind-toggle:has(input:not(:checked)) {
+  opacity: 0.35;
+}
+.ind-toggle:hover {
+  opacity: 1;
+}
 
 /* ── Sidebar ── */
 .sidebar {
