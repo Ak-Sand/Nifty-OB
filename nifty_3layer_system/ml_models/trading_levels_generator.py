@@ -40,19 +40,20 @@ class TradingLevelsGenerator:
         ist_now = datetime.now(self.ist)
         return ist_now.strftime("%Y-%m-%d %H:%M:%S IST")
     
-    def _check_signal_quality(self, df: pd.DataFrame, direction: str, ml_confidence: float, entry_quality: float = 50, trend_strength: float = 0) -> Dict:
+    def _check_signal_quality(self, df: pd.DataFrame, direction: str, ml_confidence: float, entry_quality: float = 50, trend_strength: float = 0, ml_result: dict = None) -> Dict:
         """
         Check if signal quality is high enough to trade.
         
         Quality checks:
-        1. Trend strength >= 50% (EMA alignment)
+        1. Trend strength >= 50% (6-EMA alignment + MTF)
         2. Entry quality >= 55% (ML timing model)
         3. RSI not extreme against direction
         4. MACD histogram confirms direction
         5. Not in choppy market
+        6. Option chain alignment (if available)
         """
         quality_score = 0
-        max_score = 5
+        max_score = 6  # 6 checks now
         rejection_reasons = []
         
         # Get latest values
@@ -127,6 +128,24 @@ class TradingLevelsGenerator:
         else:
             rejection_reasons.append(f"Choppy market: {int(direction_changes)} direction changes in 10 candles")
         
+        # === CHECK 6: Option Chain Alignment (if real OC data available) ===
+        oc_pcr = ml_result.get('oc_pcr') if ml_result else None
+        oc_score = 0.5  # Neutral default
+        if oc_pcr is not None:
+            if direction == 'BUY' and oc_pcr > 0.9:  # Put heavy = bullish support
+                oc_score = 1.0
+            elif direction == 'SELL' and oc_pcr < 1.1:  # Call heavy = bearish support
+                oc_score = 1.0
+            elif direction == 'BUY' and oc_pcr < 0.6:
+                oc_score = 0
+                rejection_reasons.append(f"OC bearish: PCR {oc_pcr:.2f} (call heavy, risky to BUY)")
+            elif direction == 'SELL' and oc_pcr > 1.8:
+                oc_score = 0
+                rejection_reasons.append(f"OC bullish: PCR {oc_pcr:.2f} (put heavy, risky to SELL)")
+            else:
+                oc_score = 0.5
+        quality_score += oc_score
+        
         # Final quality assessment
         quality_pct = (quality_score / max_score) * 100
         is_quality_signal = quality_pct >= 70  # Need at least 70% quality (was 60%)
@@ -147,22 +166,24 @@ class TradingLevelsGenerator:
             }
         }
     
-    def calculate_levels(self, df: pd.DataFrame) -> Dict:
+    def calculate_levels(self, df: pd.DataFrame, live_oc_data: dict = None, ob_features: dict = None) -> Dict:
         """
         Convert ML prediction to trading levels WITH QUALITY FILTERS
         
         Args:
             df: DataFrame with OHLCV data
+            live_oc_data: Real option chain features (PCR, max pain, OI)
+            ob_features: Order book imbalance features
         
         Returns:
             Dictionary with Level, Entry, Exit, SL, and metadata
         """
         # Generate features if not present (needed for quality checks)
         if 'rsi' not in df.columns or 'ema_20' not in df.columns:
-            df = self.predictor.fe.generate_all_features(df)
+            df = self.predictor.fe.generate_all_features(df, live_oc_data=live_oc_data)
         
-        # Get ML prediction
-        ml_result = self.predictor.predict_direction(df)
+        # Get ML prediction (with real market data)
+        ml_result = self.predictor.predict_direction(df, live_oc_data=live_oc_data, ob_features=ob_features)
         
         # Current market data
         current_price = df['close'].iloc[-1]
@@ -196,13 +217,17 @@ class TradingLevelsGenerator:
                 'atr': round(atr, 2),
                 'recent_20c_high': round(recent_high, 2),
                 'recent_20c_low': round(recent_low, 2),
-                'wait_reason': "No clear trend — EMAs not aligned. Waiting for trend."
+                'wait_reason': "No clear trend — EMAs not aligned. Waiting for trend.",
+                # Market data overlays
+                'oc_pcr': ml_result.get('oc_pcr'),
+                'oc_max_pain': ml_result.get('oc_max_pain'),
+                'ob_imbalance': ml_result.get('ob_imbalance'),
             }
         
         # ========== QUALITY FILTER CHECK ==========
         entry_quality = ml_result.get('entry_quality', ml_result['confidence'])
         trend_strength = ml_result.get('trend_strength', 50)
-        quality = self._check_signal_quality(df, ml_result['direction'], ml_result['confidence'], entry_quality, trend_strength)
+        quality = self._check_signal_quality(df, ml_result['direction'], ml_result['confidence'], entry_quality, trend_strength, ml_result=ml_result)
         
         if not quality['is_quality_signal']:
             # Signal failed quality check - return WAIT

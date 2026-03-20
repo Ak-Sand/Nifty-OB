@@ -20,6 +20,8 @@ sys.path.append(str(PROJECT_ROOT))
 
 from integrations.dhan_client import DhanAPIClient, DhanConfig
 from integrations.dhan_websocket import DhanWebSocket, ExchangeSegment, InstrumentType, TickData
+from integrations.option_chain_features import OptionChainFeatures
+from integrations.orderbook_features import OrderBookFeatures
 from config.instrument_config import InstrumentManager
 from ml_models.trading_levels_generator import TradingLevelsGenerator
 from ml_models.level_tracker import LevelTracker
@@ -52,6 +54,8 @@ except Exception as e:
 
 levels_generator = TradingLevelsGenerator()
 level_tracker = LevelTracker(db_path="data/trading_metrics.db")
+oc_feature_extractor = OptionChainFeatures(dhan_client)  # Real option chain features
+ob_feature_extractor = OrderBookFeatures()                # Order book imbalance features
 LEVEL_CACHE: Dict[str, Dict[str, Any]] = {}
 ACTIVE_SIGNALS: Dict[str, Dict[str, Any]] = {}  # Track active signals for outcome checking
 HOLD_WINDOW_SECONDS = 15 * 60  # 15-minute cadence from server start
@@ -216,12 +220,23 @@ async def _start_dhan_stream():
         }
         asyncio.create_task(stream_hub.broadcast(symbol, payload))
 
+    def on_depth(depth):
+        """Feed market depth into order book feature extractor."""
+        try:
+            ob_feature_extractor.update_depth(
+                bids=depth.bids if depth.bids else [],
+                asks=depth.asks if depth.asks else []
+            )
+        except Exception as e:
+            logger.debug(f"Depth processing error: {e}")
+
     # Persistent reconnect loop
     while True:
         try:
             ws = DhanWebSocket(access_token=config.access_token, client_id=config.client_id)
             _dhan_ws = ws  # Store globally for option subscriptions
             ws.on_tick(on_tick)
+            ws.on_depth(on_depth)  # Feed market depth into order book analyzer
             await ws.connect()
 
             for key in ["NIFTY", "SENSEX"]:
@@ -334,6 +349,19 @@ async def _subscribe_option_strikes(symbol: str, ws_strikes: list, all_strikes: 
         try:
             await _dhan_ws.subscribe_batch_ticker(new_instruments)
             logger.info(f"✓ Subscribed to {len(new_instruments)} option contracts + {len(position_sec_ids)} positions for {symbol}")
+            
+            # Subscribe depth for ATM contracts (first 4 instruments = ATM CE+PE)
+            # This feeds order book data into OrderBookFeatures for institutional signal
+            exc_seg = ExchangeSegment.NSE_FNO if exc_seg_str == "NSE_FNO" else ExchangeSegment.BSE_FNO
+            for depth_inst in new_instruments[:4]:
+                try:
+                    await _dhan_ws.subscribe_depth(
+                        security_id=depth_inst["security_id"],
+                        exchange_segment=exc_seg,
+                        instrument_type=InstrumentType.OPTIDX,
+                    )
+                except Exception:
+                    pass
         except Exception as e:
             logger.error(f"Failed to subscribe to options: {e}")
 
@@ -1507,7 +1535,20 @@ def levels(
     if len(df) < 60:
         raise HTTPException(status_code=400, detail="Not enough candles for feature generation")
 
-    result = levels_generator.calculate_levels(df)
+    # Fetch real option chain features (PCR, max pain, OI buildup)
+    live_oc_data = None
+    try:
+        spot_price = float(df["close"].iloc[-1])
+        live_oc_data = oc_feature_extractor.fetch_features(symbol=symbol.upper(), spot_price=spot_price)
+    except Exception as e:
+        logger.warning(f"Could not fetch option chain features: {e}")
+    
+    # Get order book features (if depth data available from WebSocket)
+    ob_data = None
+    if ob_feature_extractor.has_data:
+        ob_data = ob_feature_extractor.get_features()
+
+    result = levels_generator.calculate_levels(df, live_oc_data=live_oc_data, ob_features=ob_data)
     result["symbol"] = symbol.upper()
     result["generated_at_utc"] = now.isoformat()
 

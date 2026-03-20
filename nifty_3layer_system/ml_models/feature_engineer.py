@@ -31,10 +31,12 @@ class FeatureEngineer:
         df['rsi_5'] = self.ti.calculate_rsi(df['close'], period=5)
         df['rsi_21'] = self.ti.calculate_rsi(df['close'], period=21)
         
-        # Moving averages
+        # Moving averages — ALL 6 EMAs for full trend structure
         df['ema_5'] = self.ti.calculate_ema(df['close'], period=5)
+        df['ema_12'] = self.ti.calculate_ema(df['close'], period=12)
         df['ema_20'] = self.ti.calculate_ema(df['close'], period=20)
         df['ema_50'] = self.ti.calculate_ema(df['close'], period=50)
+        df['ema_100'] = self.ti.calculate_ema(df['close'], period=100)
         df['ema_200'] = self.ti.calculate_ema(df['close'], period=200)
         
         # VWAP (Volume Weighted Average Price) — DAILY RESET
@@ -92,20 +94,52 @@ class FeatureEngineer:
         df['roc_5'] = ((df['close'] - df['close'].shift(5)) / df['close'].shift(5)) * 100
         df['roc_10'] = ((df['close'] - df['close'].shift(10)) / df['close'].shift(10)) * 100
         
-        # Distance from EMAs (percentage)
+        # Distance from ALL 6 EMAs (percentage)
         df['dist_ema5'] = ((df['close'] - df['ema_5']) / df['close']) * 100
+        df['dist_ema12'] = ((df['close'] - df['ema_12']) / df['close']) * 100
         df['dist_ema20'] = ((df['close'] - df['ema_20']) / df['close']) * 100
         df['dist_ema50'] = ((df['close'] - df['ema_50']) / df['close']) * 100
+        df['dist_ema100'] = ((df['close'] - df['ema_100']) / df['close']) * 100
         df['dist_ema200'] = ((df['close'] - df['ema_200']) / df['close']) * 100
         
-        # EMA alignment (is trend aligned?)
-        df['ema_alignment'] = np.where(
+        # EMA alignment — full 6-EMA stacking score
+        # Perfect bullish: EMA5 > EMA12 > EMA20 > EMA50 > EMA100 > EMA200
+        # Score: count how many adjacent pairs are correctly ordered
+        bull_pairs = (
+            (df['ema_5'] > df['ema_12']).astype(int) +
+            (df['ema_12'] > df['ema_20']).astype(int) +
+            (df['ema_20'] > df['ema_50']).astype(int) +
+            (df['ema_50'] > df['ema_100']).astype(int) +
+            (df['ema_100'] > df['ema_200']).astype(int)
+        )
+        bear_pairs = (
+            (df['ema_5'] < df['ema_12']).astype(int) +
+            (df['ema_12'] < df['ema_20']).astype(int) +
+            (df['ema_20'] < df['ema_50']).astype(int) +
+            (df['ema_50'] < df['ema_100']).astype(int) +
+            (df['ema_100'] < df['ema_200']).astype(int)
+        )
+        # +5 = perfect bullish stack, -5 = perfect bearish stack, 0 = mixed
+        df['ema_alignment'] = bull_pairs - bear_pairs
+        
+        # Binary alignment: old-style for backward compat (3-EMA)
+        df['ema_alignment_3'] = np.where(
             (df['ema_5'] > df['ema_20']) & (df['ema_20'] > df['ema_50']), 1,
             np.where((df['ema_5'] < df['ema_20']) & (df['ema_20'] < df['ema_50']), -1, 0)
         )
 
         # Macro baseline trend regime (EMA200)
         df['trend_regime'] = np.where(df['close'] >= df['ema_200'], 1, -1)
+        
+        # Price position relative to EMA ribbon (which EMA is price closest to)
+        # Higher = price above all EMAs (strong uptrend), lower = below all
+        ema_cols = ['ema_5', 'ema_12', 'ema_20', 'ema_50', 'ema_100', 'ema_200']
+        above_count = sum((df['close'] > df[col]).astype(int) for col in ema_cols)
+        df['price_vs_ema_ribbon'] = above_count / 6  # 0 to 1 (1 = above all 6)
+
+        # EMA12 vs EMA100 crossover (medium-term trend change detector)
+        df['ema12_above_ema100'] = (df['ema_12'] > df['ema_100']).astype(int)
+        df['ema12_ema100_spread'] = ((df['ema_12'] - df['ema_100']) / df['close']) * 100
         
         # ===== NEW: Momentum persistence & candle structure features =====
         
@@ -132,17 +166,15 @@ class FeatureEngineer:
         df['upper_wick_ratio'] = (df['high'] - df[['close', 'open']].max(axis=1)) / total_range
         df['lower_wick_ratio'] = (df[['close', 'open']].min(axis=1) - df['low']) / total_range
         
-        # EMA slope (acceleration) — derivative of trend
+        # EMA slope (acceleration) — derivative of trend for ALL key EMAs
         df['ema5_slope'] = df['ema_5'].diff() / df['ema_5'].shift(1) * 1000
+        df['ema12_slope'] = df['ema_12'].diff() / df['ema_12'].shift(1) * 1000
         df['ema20_slope'] = df['ema_20'].diff() / df['ema_20'].shift(1) * 1000
+        df['ema50_slope'] = df['ema_50'].diff() / df['ema_50'].shift(1) * 1000
         
         # Slope acceleration (2nd derivative — is momentum accelerating or decelerating?)
         df['ema5_accel'] = df['ema5_slope'].diff()
-        
-        # Higher-timeframe trend via 15-min EMA (resample 3 candles)
-        df['ema_15m'] = df['close'].ewm(span=15, adjust=False).mean()  # ~15m EMA on 5m data
-        df['dist_ema15m'] = ((df['close'] - df['ema_15m']) / df['close']) * 100
-        df['htf_trend'] = np.where(df['ema_5'] > df['ema_15m'], 1, -1)  # Higher timeframe alignment
+        df['ema12_accel'] = df['ema12_slope'].diff()
         
         # logger.info("✓ Price features calculated")
         return df
@@ -196,6 +228,129 @@ class FeatureEngineer:
                                        np.where(df['hour'] < 14, 1, 2))
         
         # logger.info("✓ Time features calculated")
+        return df
+    
+    def calculate_multitimeframe_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        PROPER multi-timeframe features by resampling 5m data to 15m and 1h.
+        This gives actual higher-timeframe structure, not fake EMA spans.
+        """
+        if not isinstance(df.index, pd.DatetimeIndex):
+            df.index = pd.to_datetime(df.index)
+        
+        # ===== 15-MINUTE TIMEFRAME =====
+        df_15m = df[['open', 'high', 'low', 'close', 'volume']].resample('15min').agg({
+            'open': 'first', 'high': 'max', 'low': 'min', 'close': 'last', 'volume': 'sum'
+        }).dropna()
+        
+        # 15m EMAs
+        df_15m['ema5_15m'] = df_15m['close'].ewm(span=5, adjust=False).mean()
+        df_15m['ema20_15m'] = df_15m['close'].ewm(span=20, adjust=False).mean()
+        df_15m['ema50_15m'] = df_15m['close'].ewm(span=50, adjust=False).mean()
+        df_15m['rsi_15m'] = self.ti.calculate_rsi(df_15m['close'], period=14)
+        
+        # 15m trend alignment
+        df_15m['htf_15m_trend'] = np.where(
+            (df_15m['ema5_15m'] > df_15m['ema20_15m']) & (df_15m['ema20_15m'] > df_15m['ema50_15m']), 1,
+            np.where((df_15m['ema5_15m'] < df_15m['ema20_15m']) & (df_15m['ema20_15m'] < df_15m['ema50_15m']), -1, 0)
+        )
+        
+        # 15m candle structure
+        df_15m['htf_15m_body_ratio'] = (df_15m['close'] - df_15m['open']).abs() / (df_15m['high'] - df_15m['low'] + 1e-10)
+        
+        # Map back to 5m using forward-fill (each 5m bar gets its parent 15m value)
+        htf_15m_cols = ['ema5_15m', 'ema20_15m', 'ema50_15m', 'rsi_15m', 'htf_15m_trend', 'htf_15m_body_ratio']
+        for col in htf_15m_cols:
+            df[col] = df_15m[col].reindex(df.index, method='ffill')
+        
+        # Distance from 15m EMAs
+        df['dist_ema5_15m'] = ((df['close'] - df['ema5_15m']) / df['close']) * 100
+        df['dist_ema20_15m'] = ((df['close'] - df['ema20_15m']) / df['close']) * 100
+        
+        # ===== 1-HOUR TIMEFRAME =====
+        df_1h = df[['open', 'high', 'low', 'close', 'volume']].resample('1h').agg({
+            'open': 'first', 'high': 'max', 'low': 'min', 'close': 'last', 'volume': 'sum'
+        }).dropna()
+        
+        df_1h['ema5_1h'] = df_1h['close'].ewm(span=5, adjust=False).mean()
+        df_1h['ema20_1h'] = df_1h['close'].ewm(span=20, adjust=False).mean()
+        df_1h['rsi_1h'] = self.ti.calculate_rsi(df_1h['close'], period=14)
+        
+        # 1h trend
+        df_1h['htf_1h_trend'] = np.where(
+            df_1h['ema5_1h'] > df_1h['ema20_1h'], 1,
+            np.where(df_1h['ema5_1h'] < df_1h['ema20_1h'], -1, 0)
+        )
+        
+        # Map to 5m
+        htf_1h_cols = ['ema5_1h', 'ema20_1h', 'rsi_1h', 'htf_1h_trend']
+        for col in htf_1h_cols:
+            df[col] = df_1h[col].reindex(df.index, method='ffill')
+        
+        df['dist_ema5_1h'] = ((df['close'] - df['ema5_1h']) / df['close']) * 100
+        
+        # ===== CROSS-TIMEFRAME ALIGNMENT =====
+        # All 3 timeframes agreeing = strongest signal
+        # 5m trend from ema_alignment_3
+        if 'ema_alignment_3' not in df.columns:
+            df['ema_alignment_3'] = np.where(
+                (df['ema_5'] > df['ema_20']) & (df['ema_20'] > df['ema_50']), 1,
+                np.where((df['ema_5'] < df['ema_20']) & (df['ema_20'] < df['ema_50']), -1, 0)
+            )
+        
+        # MTF agreement: sum of 5m + 15m + 1h trend direction (-3 to +3)
+        df['mtf_agreement'] = (
+            df['ema_alignment_3'].fillna(0) + 
+            df['htf_15m_trend'].fillna(0) + 
+            df['htf_1h_trend'].fillna(0)
+        )
+        
+        return df
+    
+    def calculate_prev_day_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Previous day's High, Low, Close features.
+        These are CRITICAL for intraday scalping — price reacts to yesterday's range.
+        """
+        if not isinstance(df.index, pd.DatetimeIndex):
+            df.index = pd.to_datetime(df.index)
+        
+        _day_s = pd.Series(df.index.date, index=df.index)
+        
+        # Daily aggregates
+        daily = df.groupby(_day_s).agg({'high': 'max', 'low': 'min', 'close': 'last', 'open': 'first'})
+        
+        # Shift to get PREVIOUS day values
+        prev_daily = daily.shift(1)
+        prev_daily.columns = ['prev_day_high', 'prev_day_low', 'prev_day_close', 'prev_day_open']
+        
+        # Map back to 5m bars
+        df['_day_key'] = _day_s
+        df = df.merge(prev_daily, left_on='_day_key', right_index=True, how='left')
+        
+        # Distance from previous day levels (percentage)
+        df['dist_prev_high'] = ((df['close'] - df['prev_day_high']) / df['close']) * 100
+        df['dist_prev_low'] = ((df['close'] - df['prev_day_low']) / df['close']) * 100
+        df['dist_prev_close'] = ((df['close'] - df['prev_day_close']) / df['close']) * 100
+        
+        # Previous day range (volatility context)
+        df['prev_day_range'] = df['prev_day_high'] - df['prev_day_low']
+        df['prev_day_range_pct'] = (df['prev_day_range'] / df['prev_day_close']) * 100
+        
+        # Price position relative to previous day's range
+        # 0 = at prev low, 1 = at prev high, >1 = breakout above, <0 = breakdown below
+        df['price_in_prev_range'] = (df['close'] - df['prev_day_low']) / (df['prev_day_range'] + 1e-10)
+        
+        # Is price breaking out of previous day's range?
+        df['above_prev_high'] = (df['close'] > df['prev_day_high']).astype(int)
+        df['below_prev_low'] = (df['close'] < df['prev_day_low']).astype(int)
+        
+        # Previous day candle type (bullish/bearish)
+        df['prev_day_bullish'] = (df['prev_day_close'] > df['prev_day_open']).astype(int)
+        
+        # Clean up
+        df.drop(columns=['_day_key'], inplace=True)
+        
         return df
     
     def calculate_volatility_features(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -282,7 +437,7 @@ class FeatureEngineer:
         df['near_resistance'] = (df['resistance_20'] - df['close']) / df['close'] < 0.005
         df['near_support'] = (df['close'] - df['support_20']) / df['close'] < 0.005
         
-        # CPR (Central Pivot Range) - POWERFUL FOR INTRADAY SCALPING
+        # CPR (Central Pivot Range) + FULL PIVOT LEVELS S1-S3, R1-R3
         # Uses PREVIOUS DAY'S high, low, close (not current candle!)
         if isinstance(df.index, pd.DatetimeIndex):
             _day = df.index.date
@@ -298,14 +453,38 @@ class FeatureEngineer:
         df['_day_key'] = _day_s
         df = df.merge(prev_day_data, left_on='_day_key', right_index=True, how='left')
         
-        # Calculate CPR from previous day
+        # ===== PIVOT POINT (Standard Pivot) =====
         df['pivot'] = (df['prev_high'] + df['prev_low'] + df['prev_close']) / 3
-        df['cpr_tc'] = ((df['prev_high'] + df['prev_low']) / 2) + (df['pivot'] - (df['prev_high'] + df['prev_low']) / 2)
-        df['cpr_bc'] = ((df['prev_high'] + df['prev_low']) / 2) - (df['pivot'] - (df['prev_high'] + df['prev_low']) / 2)
+        
+        # ===== CPR (Central Pivot Range) =====
+        df['cpr_tc'] = (df['prev_high'] + df['prev_low']) / 2 * 2 - df['pivot']  # TC = (H+L)/2 adjusted
+        # Simplified: TC = 2*Pivot - BC where BC = (H+L)/2
+        bc = (df['prev_high'] + df['prev_low']) / 2
+        df['cpr_tc'] = 2 * df['pivot'] - bc
+        df['cpr_bc'] = bc
         df['cpr_width'] = (df['cpr_tc'] - df['cpr_bc']).abs()
+        
+        # ===== SUPPORT LEVELS S1, S2, S3 =====
+        df['s1'] = 2 * df['pivot'] - df['prev_high']
+        df['s2'] = df['pivot'] - (df['prev_high'] - df['prev_low'])
+        df['s3'] = df['prev_low'] - 2 * (df['prev_high'] - df['pivot'])
+        
+        # ===== RESISTANCE LEVELS R1, R2, R3 =====
+        df['r1'] = 2 * df['pivot'] - df['prev_low']
+        df['r2'] = df['pivot'] + (df['prev_high'] - df['prev_low'])
+        df['r3'] = df['prev_high'] + 2 * (df['pivot'] - df['prev_low'])
         
         # Clean up temp columns
         df.drop(columns=['_day_key', 'prev_high', 'prev_low', 'prev_close'], inplace=True)
+        
+        # ===== DISTANCE FROM ALL PIVOT LEVELS =====
+        df['dist_to_pivot'] = ((df['close'] - df['pivot']) / df['close']) * 100
+        df['dist_to_s1'] = ((df['close'] - df['s1']) / df['close']) * 100
+        df['dist_to_s2'] = ((df['close'] - df['s2']) / df['close']) * 100
+        df['dist_to_s3'] = ((df['close'] - df['s3']) / df['close']) * 100
+        df['dist_to_r1'] = ((df['r1'] - df['close']) / df['close']) * 100
+        df['dist_to_r2'] = ((df['r2'] - df['close']) / df['close']) * 100
+        df['dist_to_r3'] = ((df['r3'] - df['close']) / df['close']) * 100
         
         # Distance from CPR levels
         df['dist_to_cpr_tc'] = ((df['cpr_tc'] - df['close']) / df['close']) * 100
@@ -321,6 +500,25 @@ class FeatureEngineer:
         # Proximity to CPR (0-1, where 1 is exactly at CPR)
         df['cpr_proximity'] = 1 - (np.abs(df['close'] - df['cpr_midpoint']) / (df['cpr_width'] / 2 + 1e-10))
         df['cpr_proximity'] = np.clip(df['cpr_proximity'], 0, 1)
+        
+        # ===== NEAREST PIVOT LEVEL DETECTION =====
+        # Which S/R level is price closest to? (helps ML understand zone context)
+        pivot_levels = {
+            's3': df['s3'], 's2': df['s2'], 's1': df['s1'],
+            'pivot': df['pivot'],
+            'r1': df['r1'], 'r2': df['r2'], 'r3': df['r3']
+        }
+        all_dists = pd.DataFrame({
+            name: (df['close'] - level).abs() for name, level in pivot_levels.items()
+        })
+        # Encode nearest level as number: S3=-3, S2=-2, S1=-1, Pivot=0, R1=1, R2=2, R3=3
+        level_encoding = {'s3': -3, 's2': -2, 's1': -1, 'pivot': 0, 'r1': 1, 'r2': 2, 'r3': 3}
+        # Handle rows where all pivot values are NaN (first day — no previous day data)
+        has_pivots = all_dists.notna().any(axis=1)
+        nearest_level_name = pd.Series(index=df.index, dtype='object')
+        nearest_level_name.loc[has_pivots] = all_dists.loc[has_pivots].idxmin(axis=1)
+        df['nearest_pivot_level'] = nearest_level_name.map(level_encoding).astype(float)
+        df['dist_to_nearest_pivot'] = all_dists.min(axis=1) / df['close'] * 100
         
         # logger.info("✓ Support/resistance features calculated")
         return df
@@ -362,37 +560,79 @@ class FeatureEngineer:
         # logger.info("✓ Gap and open features calculated")
         return df
     
-    def calculate_options_features(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Synthetic options-based features (derived from price action & volatility)"""
-        # logger.info("Calculating options-derived features...")
+    def calculate_options_features(self, df: pd.DataFrame, live_oc_data: dict = None) -> pd.DataFrame:
+        """
+        Option chain features.
         
+        During LIVE trading: pass live_oc_data dict with real PCR, max_pain, OI data.
+        During TRAINING: uses volatility-derived proxies (best we can do without historical OC).
+        
+        live_oc_data format:
+        {
+            'pcr': float,           # Put-Call ratio
+            'max_pain': float,      # Max pain strike
+            'total_ce_oi': int,     # Total call OI
+            'total_pe_oi': int,     # Total put OI
+            'atm_ce_oi': int,       # ATM call OI
+            'atm_pe_oi': int,       # ATM put OI
+            'atm_iv': float,        # ATM implied volatility
+            'oi_buildup_ce': int,   # Call OI change
+            'oi_buildup_pe': int,   # Put OI change
+        }
+        """
         # Make sure volatility features exist
         if 'volatility_20' not in df.columns:
             df['volatility_20'] = df['close'].pct_change().rolling(window=20).std() * 100
         
-        # Simulated PCR (Put-Call Ratio) from price volatility
-        # High volatility = more put buying = higher PCR
-        df['simulated_pcr'] = (1 + (df['volatility_20'].fillna(0) / 100)).fillna(1)
-        
-        # Simulated OI skew (based on momentum)
-        # Bullish momentum = Call heavy, Bearish = Put heavy
-        df['momentum_10'] = ((df['close'] - df['close'].shift(10)) / df['close'].shift(10)) * 100
-        df['oi_skew'] = np.where(df['momentum_10'].fillna(0) > 0, 0.7, 1.3)
-        
-        # IV Skew (approximated from RSI)
-        # Extreme RSI values suggest elevated IV
-        df['iv_skew'] = np.where(
-            (df['rsi'].fillna(50) > 70) | (df['rsi'].fillna(50) < 30),
-            1.5,  # High IV
-            1.0   # Normal IV
-        )
-        
-        # Options sentiment indicator
-        df['options_sentiment'] = (
-            (1 - (df['simulated_pcr'] - 1) * 50) +
-            ((df['rsi'].fillna(50) - 50) / 100) +
-            np.clip(df['momentum_10'].fillna(0) / 100, -1, 1)
-        ) / 3
+        if live_oc_data and live_oc_data.get('pcr') is not None:
+            # ===== REAL OPTION CHAIN DATA (live only) =====
+            df['pcr'] = live_oc_data['pcr']
+            df['max_pain'] = live_oc_data.get('max_pain', df['close'].iloc[-1])
+            df['dist_to_max_pain'] = ((df['close'] - df['max_pain']) / df['close']) * 100
+            
+            total_ce = live_oc_data.get('total_ce_oi', 1)
+            total_pe = live_oc_data.get('total_pe_oi', 1)
+            df['oi_imbalance'] = (total_pe - total_ce) / (total_pe + total_ce + 1)
+            
+            atm_ce = live_oc_data.get('atm_ce_oi', 1)
+            atm_pe = live_oc_data.get('atm_pe_oi', 1)
+            df['atm_pcr'] = atm_pe / (atm_ce + 1)
+            
+            df['atm_iv'] = live_oc_data.get('atm_iv', df['volatility_20'].iloc[-1] if len(df) > 0 else 15)
+            
+            # OI buildup direction (call writing = bearish, put writing = bullish)
+            ce_change = live_oc_data.get('oi_buildup_ce', 0)
+            pe_change = live_oc_data.get('oi_buildup_pe', 0)
+            df['oi_buildup_signal'] = np.where(
+                pe_change > ce_change, 1,    # More put writing = bullish
+                np.where(ce_change > pe_change, -1, 0)  # More call writing = bearish
+            )
+        else:
+            # ===== TRAINING MODE: volatility-derived proxies =====
+            # These are approximations for training when we don't have historical OC data
+            # PCR proxy: high vol regime + downward momentum → higher PCR
+            momentum_10 = ((df['close'] - df['close'].shift(10)) / df['close'].shift(10)) * 100
+            df['pcr'] = 1.0 + (df['volatility_20'].fillna(0) / 200) - (momentum_10.fillna(0) / 200)
+            df['pcr'] = df['pcr'].clip(0.3, 3.0)
+            
+            # Max pain proxy: use pivot point as approximation
+            if 'pivot' in df.columns:
+                df['max_pain'] = df['pivot']
+            else:
+                df['max_pain'] = df['close'].rolling(75).mean()  # ~1 day avg as proxy
+            df['dist_to_max_pain'] = ((df['close'] - df['max_pain']) / df['close']) * 100
+            
+            df['oi_imbalance'] = (df['pcr'] - 1) / (df['pcr'] + 1)  # Derived from PCR proxy
+            df['atm_pcr'] = df['pcr']  # Same as overall in proxy mode
+            df['atm_iv'] = df['volatility_20'].fillna(15)
+            
+            # OI buildup signal from volume + price action
+            vol_spike = df['volume'] > df['volume'].rolling(20).mean() * 1.5
+            price_up = df['close'] > df['close'].shift(1)
+            df['oi_buildup_signal'] = np.where(
+                vol_spike & price_up, 1,     # High vol + up = likely put writing (bullish)
+                np.where(vol_spike & ~price_up, -1, 0)  # High vol + down = call writing (bearish)
+            )
         
         # Institutional activity proxy (volume spikes with price moves)
         df['inst_activity'] = ((df['volume'].rolling(5).std() / (df['volume_ma20'].fillna(df['volume'].mean()) + 1)) * 100).fillna(0)
@@ -400,8 +640,14 @@ class FeatureEngineer:
         # logger.info("✓ Options-derived features calculated")
         return df
     
-    def generate_all_features(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Generate complete feature set"""
+    def generate_all_features(self, df: pd.DataFrame, live_oc_data: dict = None) -> pd.DataFrame:
+        """
+        Generate complete feature set.
+        
+        Args:
+            df: OHLCV DataFrame
+            live_oc_data: Real option chain data dict (live trading only, None for training)
+        """
         # logger.info("="*70)
         # logger.info("GENERATING FEATURES (15MIN HORIZON + OPTIONS DATA)")
         # logger.info("="*70)
@@ -414,11 +660,13 @@ class FeatureEngineer:
         df = self.calculate_price_features(df)
         df = self.calculate_volume_features(df)
         df = self.calculate_time_features(df)
+        df = self.calculate_multitimeframe_features(df)      # 15m + 1h resampled
+        df = self.calculate_prev_day_features(df)             # Previous day H/L/C
         df = self.calculate_volatility_features(df)
-        df = self.calculate_microstructure_features(df)  # NEW
-        df = self.calculate_support_resistance_features(df)  # NEW
-        df = self.calculate_gap_open_features(df)  # NEW
-        df = self.calculate_options_features(df)  # NEW: Options features
+        df = self.calculate_microstructure_features(df)
+        df = self.calculate_support_resistance_features(df)   # CPR + S1-S3, R1-R3
+        df = self.calculate_gap_open_features(df)
+        df = self.calculate_options_features(df, live_oc_data)  # Real OC when live
         
         # Drop NaN values from indicator calculations
         initial_rows = len(df)
@@ -434,25 +682,40 @@ class FeatureEngineer:
     def get_feature_columns(self) -> list:
         """Return list of feature column names (excluding target)"""
         return [
-            # Technical indicators
+            # Technical indicators (RSI multi-period)
             'rsi', 'rsi_5', 'rsi_21',
             'macd', 'macd_signal', 'macd_histogram',
             'bb_width', 'atr_pct',
             
-            # Price features
+            # Price features — ALL 6 EMAs (5,12,20,50,100,200)
             'close_position', 'price_change', 'price_change_5', 'price_change_10',
             'roc_5', 'roc_10',
-            'dist_ema5', 'dist_ema20', 'dist_ema50',
-            'dist_ema200',
+            'dist_ema5', 'dist_ema12', 'dist_ema20', 'dist_ema50',
+            'dist_ema100', 'dist_ema200',
             'dist_vwap',
-            'ema_alignment',
-            'trend_regime',
+            'ema_alignment',       # 6-EMA stack score (-5 to +5)
+            'ema_alignment_3',     # Classic 3-EMA binary
+            'trend_regime',        # Price vs EMA200
+            'price_vs_ema_ribbon', # How many EMAs price is above (0-1)
+            'ema12_above_ema100',  # Medium-term trend crossover
+            'ema12_ema100_spread', # Medium-term trend spread
             
-            # NEW: Momentum persistence & candle structure
+            # Momentum persistence & candle structure
             'consecutive_up', 'consecutive_down', 'net_streak',
             'body_ratio', 'upper_wick_ratio', 'lower_wick_ratio',
-            'ema5_slope', 'ema20_slope', 'ema5_accel',
-            'dist_ema15m', 'htf_trend',
+            'ema5_slope', 'ema12_slope', 'ema20_slope', 'ema50_slope',
+            'ema5_accel', 'ema12_accel',
+            
+            # Multi-timeframe (PROPER 15m + 1h resampling)
+            'rsi_15m', 'htf_15m_trend', 'htf_15m_body_ratio',
+            'dist_ema5_15m', 'dist_ema20_15m',
+            'rsi_1h', 'htf_1h_trend', 'dist_ema5_1h',
+            'mtf_agreement',  # 5m + 15m + 1h alignment (-3 to +3)
+            
+            # Previous day levels
+            'dist_prev_high', 'dist_prev_low', 'dist_prev_close',
+            'prev_day_range_pct', 'price_in_prev_range',
+            'above_prev_high', 'below_prev_low', 'prev_day_bullish',
             
             # Volume features
             'volume_ratio', 'volume_change', 'pv_correlation',
@@ -461,25 +724,29 @@ class FeatureEngineer:
             # Time features
             'hour', 'minute', 'day_of_week', 'market_phase',
             
-            # Volatility features (ENHANCED)
+            # Volatility features
             'volatility_5', 'volatility_20', 'volatility_ratio',
             'gk_vol', 'parkinson_vol', 'vol_of_vol',
             
-            # Market Microstructure features
+            # Market Microstructure (order flow)
             'up_ticks_20', 'order_flow_imbalance', 'vwtd', 'spread_proxy',
             
-            # Support/Resistance features (ENHANCED WITH CPR)
+            # Support/Resistance + FULL CPR + S1-S3, R1-R3
             'dist_to_resistance', 'dist_to_support', 'resistance_touches', 
             'support_touches', 'price_position_in_range', 'near_resistance', 'near_support',
             'cpr_width', 'dist_to_cpr_tc', 'dist_to_cpr_bc', 'dist_to_cpr_pivot',
             'above_cpr', 'below_cpr', 'inside_cpr', 'cpr_proximity',
+            'dist_to_pivot', 'dist_to_s1', 'dist_to_s2', 'dist_to_s3',
+            'dist_to_r1', 'dist_to_r2', 'dist_to_r3',
+            'nearest_pivot_level', 'dist_to_nearest_pivot',
             
             # Gap & Open features
             'gap', 'gap_filled', 'price_from_open', 'bullish_candle',
             'open_price_position', 'dist_from_day_open',
             
-            # Options-derived features
-            'simulated_pcr', 'oi_skew', 'iv_skew', 'options_sentiment', 'inst_activity'
+            # Option chain features (real when live, proxy when training)
+            'pcr', 'dist_to_max_pain', 'oi_imbalance', 'atm_pcr',
+            'atm_iv', 'oi_buildup_signal', 'inst_activity'
         ]
 
 

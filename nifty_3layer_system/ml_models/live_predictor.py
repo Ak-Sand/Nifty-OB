@@ -1,8 +1,9 @@
 """
 LIVE PREDICTOR: Real-Time Trend-Following Entry Quality Prediction
-- Direction from EMA trend alignment (proven market edge)
-- ML model judges entry TIMING quality (profitable vs unprofitable setup)
-- Only emits signals when trend is clear AND entry quality is high
+- Direction from 6-EMA trend alignment (5,12,20,50,100,200)
+- ML model judges entry TIMING quality (profitable vs unprofitable setup)  
+- Multi-timeframe confirmation (5m + 15m + 1h)
+- Real option chain + order book data when available
 """
 
 import pandas as pd
@@ -20,13 +21,11 @@ from ml_models.feature_engineer import FeatureEngineer
 
 class LivePredictor:
     """
-    Trend-following predictor with ML timing filter.
+    Trend-following predictor with ML timing filter + real market data.
     
-    OLD approach (failed): ML predicts direction → 50% accuracy = coin flip
-    NEW approach: 
-      - DIRECTION from EMA alignment (5 > 20 > 50 = BUY, opposite = SELL)
-      - ML predicts entry QUALITY (is this a good time to enter?)
-      - Only trade when trend is clear AND ML says timing is good
+    Direction: 6-EMA alignment (5,12,20,50,100,200) + MTF confirmation
+    Timing: XGBoost entry quality model
+    Edge: Real option chain (PCR, max pain, OI) + order book imbalance
     """
     
     def __init__(self, model_path: Optional[str] = None):
@@ -49,95 +48,175 @@ class LivePredictor:
         
         logger.info(f"✓ Model loaded: {model_path}")
     
-    def prepare_live_data(self, df: pd.DataFrame) -> pd.DataFrame:
+    def prepare_live_data(self, df: pd.DataFrame, live_oc_data: dict = None) -> pd.DataFrame:
         """Generate features from live candle data, return latest row"""
-        df_features = self.fe.generate_all_features(df)
+        df_features = self.fe.generate_all_features(df, live_oc_data=live_oc_data)
         return df_features.iloc[[-1]]
     
     def _determine_trend(self, df_prepared: pd.DataFrame) -> tuple:
         """
-        Determine market direction from EMA alignment.
-        This is the PROVEN edge — trend following works in markets.
+        Determine market direction from 6-EMA alignment + multi-timeframe.
+        
+        EMAs used: 5, 12, 20, 50, 100, 200
+        Perfect bullish: EMA5 > EMA12 > EMA20 > EMA50 > EMA100 > EMA200
+        Perfect bearish: Reverse
+        
+        Also considers:
+        - MTF agreement (5m + 15m + 1h)
+        - Price position relative to EMA ribbon
         
         Returns:
             (direction: str, trend_strength: float)
             direction: 'BUY', 'SELL', or 'NEUTRAL'
             trend_strength: 0-100 score of how strong the trend alignment is
         """
-        # Get EMA values from prepared features
+        # Get ALL 6 EMA values from prepared features
         close = df_prepared['close'].iloc[-1] if 'close' in df_prepared.columns else 0
         ema5 = df_prepared['ema_5'].iloc[-1] if 'ema_5' in df_prepared.columns else close
+        ema12 = df_prepared['ema_12'].iloc[-1] if 'ema_12' in df_prepared.columns else close
         ema20 = df_prepared['ema_20'].iloc[-1] if 'ema_20' in df_prepared.columns else close
         ema50 = df_prepared['ema_50'].iloc[-1] if 'ema_50' in df_prepared.columns else close
+        ema100 = df_prepared['ema_100'].iloc[-1] if 'ema_100' in df_prepared.columns else close
+        ema200 = df_prepared['ema_200'].iloc[-1] if 'ema_200' in df_prepared.columns else close
         
-        # Check EMA stacking
-        bullish_stack = ema5 > ema20 > ema50  # Perfect uptrend
-        bearish_stack = ema5 < ema20 < ema50  # Perfect downtrend
+        # Count correctly ordered EMA pairs (5 pairs total)
+        bull_pairs = sum([
+            ema5 > ema12, ema12 > ema20, ema20 > ema50, 
+            ema50 > ema100, ema100 > ema200
+        ])
+        bear_pairs = sum([
+            ema5 < ema12, ema12 < ema20, ema20 < ema50, 
+            ema50 < ema100, ema100 < ema200
+        ])
         
-        # Partial alignments
-        partial_bull = ema5 > ema20 and close > ema50  # Price above EMA50, short-term up
-        partial_bear = ema5 < ema20 and close < ema50  # Price below EMA50, short-term down
+        # EMA spread (wider = stronger trend)
+        ema_spread_5_20 = abs(ema5 - ema20) / close * 10000  # basis points
         
-        # Trend strength based on EMA spreads
-        ema_spread_5_20 = abs(ema5 - ema20) / close * 10000  # In basis points
-        ema_spread_20_50 = abs(ema20 - ema50) / close * 10000
+        # Multi-timeframe agreement boost
+        mtf = df_prepared['mtf_agreement'].iloc[-1] if 'mtf_agreement' in df_prepared.columns else 0
         
-        if bullish_stack:
+        # Price position in EMA ribbon
+        ribbon_pos = df_prepared['price_vs_ema_ribbon'].iloc[-1] if 'price_vs_ema_ribbon' in df_prepared.columns else 0.5
+        
+        if bull_pairs >= 4:  # At least 4 of 5 pairs aligned bullish
             direction = "BUY"
-            trend_strength = min(80 + ema_spread_5_20 * 2, 100)
-        elif bearish_stack:
+            # Base 60 + pair bonus + spread bonus + MTF bonus
+            base = 60 + (bull_pairs - 4) * 10  # 60-70 base
+            spread_bonus = min(ema_spread_5_20 * 1.5, 15)
+            mtf_bonus = max(mtf, 0) * 5  # +5 per aligned timeframe
+            trend_strength = min(base + spread_bonus + mtf_bonus, 100)
+            
+        elif bear_pairs >= 4:  # At least 4 of 5 pairs aligned bearish
             direction = "SELL"
-            trend_strength = min(80 + ema_spread_5_20 * 2, 100)
-        elif partial_bull:
+            base = 60 + (bear_pairs - 4) * 10
+            spread_bonus = min(ema_spread_5_20 * 1.5, 15)
+            mtf_bonus = max(-mtf, 0) * 5  # MTF should be negative for SELL
+            trend_strength = min(base + spread_bonus + mtf_bonus, 100)
+            
+        elif bull_pairs >= 3 and ribbon_pos > 0.6:  # Partial bull with price above most EMAs
             direction = "BUY"
-            trend_strength = min(50 + ema_spread_5_20 * 2, 75)
-        elif partial_bear:
+            trend_strength = min(40 + ema_spread_5_20 * 2 + max(mtf, 0) * 5, 65)
+            
+        elif bear_pairs >= 3 and ribbon_pos < 0.4:  # Partial bear with price below most EMAs
             direction = "SELL"
-            trend_strength = min(50 + ema_spread_5_20 * 2, 75)
+            trend_strength = min(40 + ema_spread_5_20 * 2 + max(-mtf, 0) * 5, 65)
+            
         else:
             direction = "NEUTRAL"
             trend_strength = 0
         
         return direction, trend_strength
     
-    def predict_direction(self, df: pd.DataFrame) -> Dict:
+    def predict_direction(self, df: pd.DataFrame, live_oc_data: dict = None, ob_features: dict = None) -> Dict:
         """
         Predict using TREND for direction + ML for entry timing quality.
+        
+        Args:
+            df: OHLCV DataFrame
+            live_oc_data: Real option chain data (PCR, max pain, OI) from OptionChainFeatures
+            ob_features: Order book features from OrderBookFeatures
         
         Returns:
             {
                 'direction': 'BUY' | 'SELL' | 'NEUTRAL',
-                'confidence': float (0-100) — overall signal confidence,
-                'entry_quality': float (0-100) — ML's estimate of entry timing quality,
-                'trend_strength': float (0-100) — EMA alignment strength,
+                'confidence': float (0-100),
+                'entry_quality': float (0-100),
+                'trend_strength': float (0-100),
                 'up_probability': float (0-100),
                 'down_probability': float (0-100),
                 'action': 'BUY' | 'SELL' | 'WAIT',
-                'timestamp': str
+                'timestamp': str,
+                'oc_pcr': float (if available),
+                'oc_max_pain': float (if available),
+                'ob_imbalance': float (if available),
             }
         """
         try:
-            # Prepare features
-            df_prepared = self.prepare_live_data(df)
+            # Prepare features (with real OC data if available)
+            df_prepared = self.prepare_live_data(df, live_oc_data=live_oc_data)
             X = df_prepared[self.feature_cols]
             
-            # === DIRECTION from trend alignment (not ML) ===
+            # === DIRECTION from 6-EMA trend alignment + MTF ===
             direction, trend_strength = self._determine_trend(df_prepared)
             
             # === ENTRY QUALITY from ML model ===
-            # Model predicts: "Is this a good time to enter in the trend direction?"
-            # Class 1 = good entry (would have been profitable)
-            # Class 0 = bad entry (would have lost)
             probabilities = self.model.predict_proba(X, validate_features=False)[0]
-            entry_quality = probabilities[1] * 100  # Probability of profitable entry
+            entry_quality = probabilities[1] * 100
+            
+            # === OPTION CHAIN CONFIDENCE BOOST/PENALTY ===
+            oc_boost = 0
+            if live_oc_data and live_oc_data.get('pcr') is not None:
+                pcr = live_oc_data['pcr']
+                max_pain = live_oc_data.get('max_pain', 0)
+                spot = live_oc_data.get('spot', df['close'].iloc[-1])
+                
+                # PCR > 1.2 = put heavy = bullish for underlying
+                # PCR < 0.8 = call heavy = bearish for underlying
+                if direction == "BUY" and pcr > 1.0:
+                    oc_boost += min((pcr - 1.0) * 10, 10)  # Up to +10
+                elif direction == "SELL" and pcr < 1.0:
+                    oc_boost += min((1.0 - pcr) * 10, 10)
+                elif direction == "BUY" and pcr < 0.7:
+                    oc_boost -= 10  # OC says bearish, we say buy → penalty
+                elif direction == "SELL" and pcr > 1.5:
+                    oc_boost -= 10  # OC says bullish, we say sell → penalty
+                
+                # Max pain proximity: price tends to move toward max pain
+                if max_pain > 0 and spot > 0:
+                    if direction == "BUY" and max_pain > spot:
+                        oc_boost += 5  # Max pain above → price likely to rise
+                    elif direction == "SELL" and max_pain < spot:
+                        oc_boost += 5  # Max pain below → price likely to fall
+            
+            # === ORDER BOOK CONFIDENCE BOOST/PENALTY ===
+            ob_boost = 0
+            if ob_features and ob_features.get('ob_bid_ask_imbalance', 0) != 0:
+                imbalance = ob_features['ob_bid_ask_imbalance']
+                absorption = ob_features.get('ob_absorption_score', 0)
+                
+                if direction == "BUY" and imbalance > 0.2:
+                    ob_boost += min(imbalance * 15, 10)  # Bid-heavy → supports BUY
+                elif direction == "SELL" and imbalance < -0.2:
+                    ob_boost += min(abs(imbalance) * 15, 10)
+                elif direction == "BUY" and imbalance < -0.3:
+                    ob_boost -= 8  # Sellers dominating but we're buying → penalty
+                elif direction == "SELL" and imbalance > 0.3:
+                    ob_boost -= 8
+                
+                # Absorption confirms direction
+                if direction == "BUY" and absorption > 0.2:
+                    ob_boost += 5
+                elif direction == "SELL" and absorption < -0.2:
+                    ob_boost += 5
             
             # === COMBINED CONFIDENCE ===
-            # confidence = blend of trend strength and entry quality
             if direction == "NEUTRAL":
-                confidence = entry_quality * 0.3  # Low confidence when no trend
+                confidence = entry_quality * 0.3
                 action = "WAIT"
             else:
-                confidence = (trend_strength * 0.4 + entry_quality * 0.6)
+                base_confidence = (trend_strength * 0.35 + entry_quality * 0.55)
+                confidence = base_confidence + oc_boost + ob_boost
+                confidence = max(0, min(confidence, 100))
                 
                 # Only trade if both trend and timing agree
                 if entry_quality >= 55 and trend_strength >= 50:
@@ -164,13 +243,22 @@ class LivePredictor:
                 'up_probability': round(up_prob, 2),
                 'down_probability': round(down_prob, 2),
                 'timestamp': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                'action': action
+                'action': action,
+                # Real market data overlays
+                'oc_pcr': live_oc_data.get('pcr') if live_oc_data else None,
+                'oc_max_pain': live_oc_data.get('max_pain') if live_oc_data else None,
+                'oc_boost': round(oc_boost, 1),
+                'ob_imbalance': ob_features.get('ob_bid_ask_imbalance') if ob_features else None,
+                'ob_boost': round(ob_boost, 1),
             }
             
+            # Log with market data context
+            oc_str = f" | PCR: {live_oc_data['pcr']}" if live_oc_data and live_oc_data.get('pcr') else ""
+            ob_str = f" | OB: {ob_features['ob_bid_ask_imbalance']:+.2f}" if ob_features and ob_features.get('ob_bid_ask_imbalance') else ""
             logger.info(
                 f"Prediction: {direction} | Trend: {trend_strength:.0f}% | "
                 f"Entry Quality: {entry_quality:.0f}% | Confidence: {confidence:.0f}% | "
-                f"Action: {action}"
+                f"Action: {action}{oc_str}{ob_str}"
             )
             
             return result
