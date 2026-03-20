@@ -315,6 +315,11 @@ class FeatureEngineer:
         if not isinstance(df.index, pd.DatetimeIndex):
             df.index = pd.to_datetime(df.index)
         
+        # Drop existing prev_day columns to avoid _x/_y suffix conflicts on re-merge
+        prev_cols = [c for c in df.columns if c.startswith('prev_day_') or c == '_day_key']
+        if prev_cols:
+            df = df.drop(columns=prev_cols, errors='ignore')
+        
         _day_s = pd.Series(df.index.date, index=df.index)
         
         # Daily aggregates

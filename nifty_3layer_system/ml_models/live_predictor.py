@@ -219,7 +219,7 @@ class LivePredictor:
                 confidence = max(0, min(confidence, 100))
                 
                 # Only trade if both trend and timing agree
-                if entry_quality >= 55 and trend_strength >= 50:
+                if entry_quality >= 45 and trend_strength >= 40:
                     action = direction
                 else:
                     action = "WAIT"

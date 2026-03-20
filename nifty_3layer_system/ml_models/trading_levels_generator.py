@@ -67,13 +67,13 @@ class TradingLevelsGenerator:
         else:
             rejection_reasons.append(f"Weak trend: {trend_strength:.0f}% < 50%")
         
-        # === CHECK 2: Entry Quality >= 55% (ML timing) ===
+        # === CHECK 2: Entry Quality >= 45% (ML timing) ===
         if entry_quality >= 65:
             quality_score += 1
-        elif entry_quality >= 55:
+        elif entry_quality >= 45:
             quality_score += 0.7
         else:
-            rejection_reasons.append(f"Poor entry timing: {entry_quality:.0f}% < 55%")
+            rejection_reasons.append(f"Poor entry timing: {entry_quality:.0f}% < 45%")
         
         # === CHECK 3: RSI Not Extreme Against Direction ===
         rsi = df['rsi'].iloc[-1] if 'rsi' in df.columns else 50
@@ -148,7 +148,7 @@ class TradingLevelsGenerator:
         
         # Final quality assessment
         quality_pct = (quality_score / max_score) * 100
-        is_quality_signal = quality_pct >= 70  # Need at least 70% quality (was 60%)
+        is_quality_signal = quality_pct >= 50  # Need at least 50% quality (3/6 checks)
         
         return {
             'quality_score': quality_score,
@@ -178,12 +178,14 @@ class TradingLevelsGenerator:
         Returns:
             Dictionary with Level, Entry, Exit, SL, and metadata
         """
-        # Generate features if not present (needed for quality checks)
+        # Generate features for quality checks (keep raw df for predict_direction)
+        df_raw = df.copy() if ('rsi' not in df.columns or 'ema_20' not in df.columns) else None
         if 'rsi' not in df.columns or 'ema_20' not in df.columns:
             df = self.predictor.fe.generate_all_features(df, live_oc_data=live_oc_data)
         
-        # Get ML prediction (with real market data)
-        ml_result = self.predictor.predict_direction(df, live_oc_data=live_oc_data, ob_features=ob_features)
+        # Get ML prediction — pass RAW df so features are generated cleanly (not twice)
+        predict_input = df_raw if df_raw is not None else df
+        ml_result = self.predictor.predict_direction(predict_input, live_oc_data=live_oc_data, ob_features=ob_features)
         
         # Current market data
         current_price = df['close'].iloc[-1]
@@ -210,9 +212,10 @@ class TradingLevelsGenerator:
                 'forecast_horizon': '15-30 minutes',
                 'quality_score': 0,
                 'level_zone': round((recent_high + recent_low) / 2, 2),
-                'entry': None,
-                'exit_target': None,
-                'stoploss': None,
+                'entry': round(current_price, 2),
+                'exit_target': round(current_price + atr * 1.5, 2),
+                'stoploss': round(current_price - atr * 1.0, 2),
+                'risk_reward_ratio': 1.5,
                 'current_price': round(current_price, 2),
                 'atr': round(atr, 2),
                 'recent_20c_high': round(recent_high, 2),
@@ -247,9 +250,10 @@ class TradingLevelsGenerator:
                 
                 # Partial levels (for reference only, NOT tradable)
                 'level_zone': round(recent_low if ml_result['direction'] == 'BUY' else recent_high, 2),
-                'entry': None,
-                'exit_target': None,
-                'stoploss': None,
+                'entry': round(current_price, 2),
+                'exit_target': round(current_price + atr * (1.5 if ml_result['direction'] == 'BUY' else -1.5), 2),
+                'stoploss': round(current_price - atr * (1.0 if ml_result['direction'] == 'BUY' else -1.0), 2),
+                'risk_reward_ratio': 1.5,
                 
                 # Current market info
                 'current_price': round(current_price, 2),
