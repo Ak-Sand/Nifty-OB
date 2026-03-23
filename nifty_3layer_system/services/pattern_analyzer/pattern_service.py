@@ -210,52 +210,44 @@ class PatternService:
         """
         Build chart annotation markers for the frontend.
         
+        ONLY chart patterns (structural: triangles, H&S, flags, etc.) are shown
+        as chart markers. Candlestick patterns are too numerous and clutter the
+        chart — they are displayed in the Patterns sidebar tab instead.
+        
         Each annotation:
         {
             'time': unix_timestamp,
             'position': 'aboveBar' | 'belowBar',
             'color': '#hex',
             'shape': 'arrowUp' | 'arrowDown' | 'circle',
-            'text': 'Pattern Name',
-            'size': 1 | 2,  # 1=small, 2=large
+            'text': 'Short Label',
+            'size': 1 | 2,
         }
         
         Compatible with LightweightCharts markers API.
         """
         annotations = []
 
-        # Candlestick pattern markers
-        for p in cdl_summary.get('patterns', []):
-            idx = p.get('candle_index', -1)
-            if idx < 0 or idx >= len(df):
-                continue
+        # Short abbreviations for chart pattern names (keep labels clean)
+        _abbrev = {
+            'Double Top': 'DblTop',
+            'Double Bottom': 'DblBot',
+            'Head & Shoulders': 'H&S',
+            'Inv Head & Shoulders': 'iH&S',
+            'Ascending Triangle': 'AscTri',
+            'Descending Triangle': 'DescTri',
+            'Symmetric Triangle': 'SymTri',
+            'Bull Flag': 'BullFlag',
+            'Bear Flag': 'BearFlag',
+            'Channel Breakout Up': 'ChBrkUp',
+            'Channel Breakout Down': 'ChBrkDn',
+            'Support Breakout': 'SupBrk',
+            'Resistance Breakout': 'ResBrk',
+            'VWAP Bounce': 'VWAPBnc',
+            'VWAP Rejection': 'VWAPRej',
+        }
 
-            bar_time = p.get('bar_time', None)
-            if bar_time:
-                try:
-                    ts = pd.Timestamp(bar_time)
-                    time_val = int(ts.timestamp())
-                except:
-                    continue
-            else:
-                try:
-                    time_val = int(df.index[idx].timestamp()) if hasattr(df.index[idx], 'timestamp') else 0
-                except:
-                    continue
-
-            is_bullish = p['direction'] == 'BULLISH'
-            is_high = p['reliability'] == 'HIGH'
-
-            annotations.append({
-                'time': time_val,
-                'position': 'belowBar' if is_bullish else 'aboveBar',
-                'color': '#26a69a' if is_bullish else '#ef5350',
-                'shape': 'arrowUp' if is_bullish else 'arrowDown',
-                'text': p['name'][:20],
-                'size': 2 if is_high else 1,
-            })
-
-        # Chart pattern markers (mark the end/breakout point)
+        # Only chart pattern markers (structural patterns — max ~5)
         for p in chart_summary.get('patterns', []):
             end_idx = p.get('end_index', -1)
             if end_idx < 0 or end_idx >= len(df):
@@ -267,18 +259,28 @@ class PatternService:
                 continue
 
             is_bullish = p['direction'] == 'BULLISH'
+            label = _abbrev.get(p['name'], p['name'][:8])
 
             annotations.append({
                 'time': time_val,
                 'position': 'belowBar' if is_bullish else 'aboveBar',
                 'color': '#00e676' if is_bullish else '#ff1744',
-                'shape': 'circle',
-                'text': p['name'][:20],
+                'shape': 'arrowUp' if is_bullish else 'arrowDown',
+                'text': label,
                 'size': 2,
             })
 
-        # Sort by time
-        annotations.sort(key=lambda a: a['time'])
+        # Deduplicate markers at the same time (keep only the best one per bar)
+        seen_times = {}
+        for a in annotations:
+            t = a['time']
+            if t not in seen_times:
+                seen_times[t] = a
+            else:
+                # Keep the one with larger size, or first seen
+                if a['size'] > seen_times[t]['size']:
+                    seen_times[t] = a
+        annotations = sorted(seen_times.values(), key=lambda a: a['time'])
 
         return annotations
 
