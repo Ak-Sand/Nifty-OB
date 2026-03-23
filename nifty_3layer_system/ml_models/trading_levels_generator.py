@@ -201,8 +201,20 @@ class TradingLevelsGenerator:
         
         # ========== NEUTRAL DIRECTION = WAIT (no clear trend) ==========
         if ml_result['direction'] == 'NEUTRAL':
+            # Use probability bias to set correct level direction
+            # so chart lines (entry/target/SL) make sense visually
+            is_bearish_bias = ml_result.get('down_probability', 50) > ml_result.get('up_probability', 50)
+            bias_dir = 'SELL' if is_bearish_bias else 'BUY'
+            
+            if is_bearish_bias:
+                exit_target = round(current_price - atr * 1.5, 2)
+                stoploss = round(current_price + atr * 1.0, 2)
+            else:
+                exit_target = round(current_price + atr * 1.5, 2)
+                stoploss = round(current_price - atr * 1.0, 2)
+            
             return {
-                'direction': 'NEUTRAL',
+                'direction': bias_dir,
                 'action': 'WAIT',
                 'confidence': ml_result['confidence'],
                 'up_probability': ml_result['up_probability'],
@@ -214,8 +226,8 @@ class TradingLevelsGenerator:
                 'quality_score': 0,
                 'level_zone': round((recent_high + recent_low) / 2, 2),
                 'entry': round(current_price, 2),
-                'exit_target': round(current_price + atr * 1.5, 2),
-                'stoploss': round(current_price - atr * 1.0, 2),
+                'exit_target': exit_target,
+                'stoploss': stoploss,
                 'risk_reward_ratio': 1.5,
                 'current_price': round(current_price, 2),
                 'atr': round(atr, 2),
