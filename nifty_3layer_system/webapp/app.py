@@ -1672,6 +1672,13 @@ def levels(
             'atr': float((df["high"] - df["low"]).iloc[-14:].mean()),
         }
         pattern_data = pattern_service.analyze(df, context=pat_context)
+        # Convert numpy types for JSON-safe caching
+        def _np_safe(v):
+            if isinstance(v, np.generic): return v.item()
+            if isinstance(v, dict): return {k: _np_safe(val) for k, val in v.items()}
+            if isinstance(v, list): return [_np_safe(i) for i in v]
+            return v
+        pattern_data = _np_safe(pattern_data)
         PATTERN_CACHE[symbol.upper()] = pattern_data
     except Exception as e:
         logger.warning(f"Pattern analysis failed: {e}")
