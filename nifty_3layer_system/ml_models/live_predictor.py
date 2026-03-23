@@ -4,6 +4,7 @@ LIVE PREDICTOR: Real-Time Trend-Following Entry Quality Prediction
 - ML model judges entry TIMING quality (profitable vs unprofitable setup)  
 - Multi-timeframe confirmation (5m + 15m + 1h)
 - Real option chain + order book data when available
+- Pattern analysis (TA-Lib candlestick + chart patterns) for confidence boost
 """
 
 import pandas as pd
@@ -127,7 +128,7 @@ class LivePredictor:
         
         return direction, trend_strength
     
-    def predict_direction(self, df: pd.DataFrame, live_oc_data: dict = None, ob_features: dict = None) -> Dict:
+    def predict_direction(self, df: pd.DataFrame, live_oc_data: dict = None, ob_features: dict = None, pattern_data: dict = None) -> Dict:
         """
         Predict using TREND for direction + ML for entry timing quality.
         
@@ -135,6 +136,7 @@ class LivePredictor:
             df: OHLCV DataFrame
             live_oc_data: Real option chain data (PCR, max pain, OI) from OptionChainFeatures
             ob_features: Order book features from OrderBookFeatures
+            pattern_data: Pattern analysis result from PatternService.analyze()
         
         Returns:
             {
@@ -149,6 +151,8 @@ class LivePredictor:
                 'oc_pcr': float (if available),
                 'oc_max_pain': float (if available),
                 'ob_imbalance': float (if available),
+                'pattern_boost': float (if available),
+                'pattern_direction': str (if available),
             }
         """
         try:
@@ -209,13 +213,25 @@ class LivePredictor:
                 elif direction == "SELL" and absorption < -0.2:
                     ob_boost += 5
             
+            # === PATTERN ANALYSIS CONFIDENCE BOOST/PENALTY ===
+            pattern_boost = 0
+            if pattern_data and pattern_data.get('pattern_boost') is not None:
+                pattern_boost = pattern_data['pattern_boost']  # ±12 from PatternService
+                
+                # If pattern strongly contradicts our direction, extra penalty
+                pat_dir = pattern_data.get('pattern_direction', 'NEUTRAL')
+                if direction == "BUY" and pat_dir == 'BEARISH' and pattern_boost < -5:
+                    pattern_boost *= 1.2  # Amplify contradiction penalty
+                elif direction == "SELL" and pat_dir == 'BULLISH' and pattern_boost > 5:
+                    pattern_boost *= 1.2
+            
             # === COMBINED CONFIDENCE ===
             if direction == "NEUTRAL":
                 confidence = entry_quality * 0.3
                 action = "WAIT"
             else:
                 base_confidence = (trend_strength * 0.35 + entry_quality * 0.55)
-                confidence = base_confidence + oc_boost + ob_boost
+                confidence = base_confidence + oc_boost + ob_boost + pattern_boost
                 confidence = max(0, min(confidence, 100))
                 
                 # Only trade if both trend and timing agree
@@ -250,15 +266,21 @@ class LivePredictor:
                 'oc_boost': round(oc_boost, 1),
                 'ob_imbalance': ob_features.get('ob_bid_ask_imbalance') if ob_features else None,
                 'ob_boost': round(ob_boost, 1),
+                # Pattern analysis overlays
+                'pattern_boost': round(pattern_boost, 1) if pattern_boost else 0,
+                'pattern_direction': pattern_data.get('pattern_direction') if pattern_data else None,
+                'pattern_score': pattern_data.get('pattern_score') if pattern_data else None,
+                'pattern_summary': pattern_data.get('summary') if pattern_data else None,
             }
             
             # Log with market data context
             oc_str = f" | PCR: {live_oc_data['pcr']}" if live_oc_data and live_oc_data.get('pcr') else ""
             ob_str = f" | OB: {ob_features['ob_bid_ask_imbalance']:+.2f}" if ob_features and ob_features.get('ob_bid_ask_imbalance') else ""
+            pat_str = f" | PAT: {pattern_boost:+.1f} ({pattern_data.get('pattern_direction', 'N/A')})" if pattern_data and pattern_boost else ""
             logger.info(
                 f"Prediction: {direction} | Trend: {trend_strength:.0f}% | "
                 f"Entry Quality: {entry_quality:.0f}% | Confidence: {confidence:.0f}% | "
-                f"Action: {action}{oc_str}{ob_str}"
+                f"Action: {action}{oc_str}{ob_str}{pat_str}"
             )
             
             return result

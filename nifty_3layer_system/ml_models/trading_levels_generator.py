@@ -166,7 +166,7 @@ class TradingLevelsGenerator:
             }
         }
     
-    def calculate_levels(self, df: pd.DataFrame, live_oc_data: dict = None, ob_features: dict = None) -> Dict:
+    def calculate_levels(self, df: pd.DataFrame, live_oc_data: dict = None, ob_features: dict = None, pattern_data: dict = None) -> Dict:
         """
         Convert ML prediction to trading levels WITH QUALITY FILTERS
         
@@ -174,6 +174,7 @@ class TradingLevelsGenerator:
             df: DataFrame with OHLCV data
             live_oc_data: Real option chain features (PCR, max pain, OI)
             ob_features: Order book imbalance features
+            pattern_data: Pattern analysis result from PatternService.analyze()
         
         Returns:
             Dictionary with Level, Entry, Exit, SL, and metadata
@@ -185,7 +186,7 @@ class TradingLevelsGenerator:
         
         # Get ML prediction — pass RAW df so features are generated cleanly (not twice)
         predict_input = df_raw if df_raw is not None else df
-        ml_result = self.predictor.predict_direction(predict_input, live_oc_data=live_oc_data, ob_features=ob_features)
+        ml_result = self.predictor.predict_direction(predict_input, live_oc_data=live_oc_data, ob_features=ob_features, pattern_data=pattern_data)
         
         # Current market data
         current_price = df['close'].iloc[-1]
@@ -225,6 +226,11 @@ class TradingLevelsGenerator:
                 'oc_pcr': ml_result.get('oc_pcr'),
                 'oc_max_pain': ml_result.get('oc_max_pain'),
                 'ob_imbalance': ml_result.get('ob_imbalance'),
+                # Pattern analysis overlays
+                'pattern_boost': ml_result.get('pattern_boost', 0),
+                'pattern_direction': ml_result.get('pattern_direction'),
+                'pattern_score': ml_result.get('pattern_score'),
+                'pattern_summary': ml_result.get('pattern_summary'),
             }
         
         # ========== QUALITY FILTER CHECK ==========
@@ -262,7 +268,12 @@ class TradingLevelsGenerator:
                 'recent_20c_low': round(recent_low, 2),
                 
                 # Reason
-                'wait_reason': f"Low quality signal ({quality['quality_pct']:.0f}%): {'; '.join(quality['rejection_reasons'][:2])}"
+                'wait_reason': f"Low quality signal ({quality['quality_pct']:.0f}%): {'; '.join(quality['rejection_reasons'][:2])}",
+                # Pattern analysis overlays
+                'pattern_boost': ml_result.get('pattern_boost', 0),
+                'pattern_direction': ml_result.get('pattern_direction'),
+                'pattern_score': ml_result.get('pattern_score'),
+                'pattern_summary': ml_result.get('pattern_summary'),
             }
         
         # ========== QUALITY PASSED - Generate levels ==========
@@ -278,6 +289,11 @@ class TradingLevelsGenerator:
         # Add quality info to levels
         levels['quality_score'] = quality['quality_pct']
         levels['quality_checks'] = quality['checks']
+        # Add pattern analysis overlays
+        levels['pattern_boost'] = ml_result.get('pattern_boost', 0)
+        levels['pattern_direction'] = ml_result.get('pattern_direction')
+        levels['pattern_score'] = ml_result.get('pattern_score')
+        levels['pattern_summary'] = ml_result.get('pattern_summary')
         
         return levels
     

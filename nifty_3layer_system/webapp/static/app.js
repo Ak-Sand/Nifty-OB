@@ -434,6 +434,11 @@ function updateLevelsCard(levels) {
     }
   }
 
+  // Update inline pattern boost from levels response
+  if (levels.pattern_boost !== undefined && levels.pattern_boost !== null) {
+    updatePatternBoostInline({ pattern_boost: levels.pattern_boost });
+  }
+
   lastLevels = levels;
   lastLevelGeneratedTime = Date.now();
 }
@@ -630,6 +635,8 @@ async function fetchAndApplyLevels(symbol) {
     }
     // Refresh history on new level
     loadHistory(symbol);
+    // Auto-fetch pattern analysis after levels are generated
+    fetchPatterns(symbol);
   } catch (e) {
     console.error('Levels fail:', e);
   }
@@ -890,6 +897,7 @@ function activateTab(tabName, skipStorage) {
   if (!skipStorage) sessionStorage.setItem('activeTab', tabName);
 
   if (tabName === 'history') loadHistory(activeSymbol);
+  if (tabName === 'patterns') fetchPatterns(activeSymbol);
   if (tabName === 'options') {
     loadExpiries(activeSymbol);
     loadPositions();
@@ -1312,6 +1320,194 @@ function strengthColor(score) {
   if (score >= 67) return 'rgba(34,197,94,0.2)';
   if (score >= 34) return 'rgba(245,158,11,0.2)';
   return 'rgba(239,68,68,0.15)';
+}
+
+// ══════════════════════════════════════════════════════════════════
+// PATTERN ANALYSIS
+// ══════════════════════════════════════════════════════════════════
+let lastPatternData = null;
+
+async function fetchPatterns(symbol, fresh = false) {
+  try {
+    const res = await fetch(`/api/patterns?symbol=${symbol}&fresh=${fresh}`);
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data.status !== 'ok') return null;
+    lastPatternData = data;
+    renderPatternWidget(data);
+    updatePatternBoostInline(data);
+    if (_isToggleOn('togPatterns')) applyPatternMarkers(data);
+    return data;
+  } catch (e) {
+    console.error('fetchPatterns fail:', e);
+    return null;
+  }
+}
+
+function renderPatternWidget(data) {
+  // Direction badge
+  const dirEl = document.getElementById('patDirection');
+  if (dirEl) {
+    const dir = data.pattern_direction || 'NEUTRAL';
+    dirEl.textContent = dir;
+    dirEl.className = 'pat-direction-badge ' + (dir === 'BULLISH' ? 'bullish' : dir === 'BEARISH' ? 'bearish' : '');
+  }
+
+  // Summary stats
+  const _ps = (id, val, color) => { const el = document.getElementById(id); if (el) { el.textContent = val; if (color) el.style.color = color; } };
+  const score = data.pattern_score || 0;
+  const boost = data.pattern_boost || 0;
+  _ps('patScore', score > 0 ? `+${score.toFixed(1)}` : score.toFixed(1), score > 0 ? 'var(--green)' : score < 0 ? 'var(--red)' : 'var(--muted)');
+  _ps('patBoost', boost > 0 ? `+${boost.toFixed(1)}` : boost.toFixed(1), boost > 0 ? 'var(--green)' : boost < 0 ? 'var(--red)' : 'var(--muted)');
+  _ps('patTotal', data.total_patterns || 0);
+  _ps('patHighRel', data.high_reliability_count || 0);
+
+  // Candlestick list
+  const cdlList = document.getElementById('patCandlestickList');
+  if (cdlList) {
+    const patterns = (data.candlestick && data.candlestick.patterns) || [];
+    if (!patterns.length) {
+      cdlList.innerHTML = '<div class="pat-empty">No candlestick patterns</div>';
+    } else {
+      cdlList.innerHTML = patterns.map(p => {
+        const dir = p.direction || 'NEUTRAL';
+        const cls = dir === 'BULLISH' ? 'bullish' : dir === 'BEARISH' ? 'bearish' : 'neutral';
+        const arrow = dir === 'BULLISH' ? '▲' : dir === 'BEARISH' ? '▼' : '●';
+        const rel = (p.reliability || 'LOW').toUpperCase();
+        return `<div class="pat-item ${cls}">
+          <span class="pat-item-arrow" style="color:${cls === 'bullish' ? 'var(--green)' : cls === 'bearish' ? 'var(--red)' : 'var(--muted)'}">${arrow}</span>
+          <span class="pat-item-name" title="${p.description || p.name}">${p.name}</span>
+          <span class="pat-item-rel ${rel.toLowerCase()}">${rel}</span>
+        </div>`;
+      }).join('');
+    }
+  }
+
+  // Chart patterns list
+  const chartList = document.getElementById('patChartList');
+  if (chartList) {
+    const patterns = (data.chart_patterns && data.chart_patterns.patterns) || [];
+    if (!patterns.length) {
+      chartList.innerHTML = '<div class="pat-empty">No chart patterns</div>';
+    } else {
+      chartList.innerHTML = patterns.map(p => {
+        const dir = p.direction || 'NEUTRAL';
+        const cls = dir === 'BULLISH' ? 'bullish' : dir === 'BEARISH' ? 'bearish' : 'neutral';
+        const arrow = dir === 'BULLISH' ? '▲' : dir === 'BEARISH' ? '▼' : '●';
+        const rel = (p.reliability || 'LOW').toUpperCase();
+        const vol = p.volume_confirmed ? ' 📊' : '';
+        return `<div class="pat-item ${cls}">
+          <span class="pat-item-arrow" style="color:${cls === 'bullish' ? 'var(--green)' : cls === 'bearish' ? 'var(--red)' : 'var(--muted)'}">${arrow}</span>
+          <span class="pat-item-name" title="${p.description || p.name}">${p.name}${vol}</span>
+          <span class="pat-item-rel ${rel.toLowerCase()}">${rel}</span>
+        </div>`;
+      }).join('');
+    }
+  }
+
+  // Meta
+  const metaEl = document.getElementById('patMeta');
+  if (metaEl) {
+    metaEl.textContent = data.analyzed_at ? `Analyzed: ${data.analyzed_at} | ${data.candles_analyzed || '?'} candles` : '--';
+  }
+}
+
+function updatePatternBoostInline(data) {
+  const el = document.getElementById('patBoostInline');
+  if (!el) return;
+  const boost = data.pattern_boost || 0;
+  if (boost === 0) {
+    el.textContent = '0';
+    el.style.color = 'var(--muted)';
+  } else {
+    el.textContent = (boost > 0 ? '+' : '') + boost.toFixed(1);
+    el.style.color = boost > 0 ? 'var(--green)' : 'var(--red)';
+  }
+}
+
+let patternMarkersSeries = [];
+function applyPatternMarkers(data) {
+  // Clear old pattern markers
+  patternMarkersSeries.forEach(s => { try { chart.removeSeries(s); } catch {} });
+  patternMarkersSeries = [];
+
+  if (!candleSeries || !isChartReady) return;
+  const annotations = data.annotations || [];
+  if (!annotations.length) return;
+
+  // LightweightCharts markers must be set on the candleSeries
+  // But we already use setMarkers for entry signal — so we merge
+  const existingMarkers = [];
+  // Keep existing entry marker if present
+  if (lastLevels && lastLevels.direction && lastCandle) {
+    const isBuy = lastLevels.direction === 'BUY';
+    existingMarkers.push({
+      time: lastCandle.time,
+      position: isBuy ? 'belowBar' : 'aboveBar',
+      color: isBuy ? '#22c55e' : '#ef4444',
+      shape: isBuy ? 'arrowUp' : 'arrowDown',
+      text: isBuy ? 'CALL' : 'PUT',
+    });
+  }
+
+  // Add pattern annotations (convert server UTC timestamps to IST)
+  const patMarkers = annotations
+    .filter(a => a && Number.isFinite(a.time))
+    .map(a => ({
+      time: a.time + IST_OFFSET,
+      position: a.position || 'aboveBar',
+      color: a.color || '#c084fc',
+      shape: a.shape || 'circle',
+      text: a.text || '?',
+    }));
+
+  // Merge and sort by time (required by LightweightCharts)
+  const allMarkers = [...existingMarkers, ...patMarkers]
+    .sort((a, b) => a.time - b.time);
+
+  try {
+    candleSeries.setMarkers(allMarkers);
+  } catch (e) {
+    console.error('setMarkers fail:', e);
+  }
+}
+
+function clearPatternMarkers() {
+  patternMarkersSeries.forEach(s => { try { chart.removeSeries(s); } catch {} });
+  patternMarkersSeries = [];
+  // Reset to just entry marker
+  if (lastLevels && lastLevels.direction && lastCandle && candleSeries) {
+    const isBuy = lastLevels.direction === 'BUY';
+    try {
+      candleSeries.setMarkers([{
+        time: lastCandle.time,
+        position: isBuy ? 'belowBar' : 'aboveBar',
+        color: isBuy ? '#22c55e' : '#ef4444',
+        shape: isBuy ? 'arrowUp' : 'arrowDown',
+        text: isBuy ? 'CALL' : 'PUT',
+      }]);
+    } catch {}
+  } else if (candleSeries) {
+    try { candleSeries.setMarkers([]); } catch {}
+  }
+}
+
+// Pattern toggle
+const togPatterns = document.getElementById('togPatterns');
+if (togPatterns) {
+  togPatterns.addEventListener('change', () => {
+    if (togPatterns.checked && lastPatternData) {
+      applyPatternMarkers(lastPatternData);
+    } else {
+      clearPatternMarkers();
+    }
+  });
+}
+
+// Pattern refresh button
+const patRefreshBtn = document.getElementById('patRefreshBtn');
+if (patRefreshBtn) {
+  patRefreshBtn.addEventListener('click', () => fetchPatterns(activeSymbol, true));
 }
 
 // ── Enter / Exit Position ──

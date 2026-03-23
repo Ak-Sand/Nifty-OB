@@ -27,6 +27,7 @@ from ml_models.trading_levels_generator import TradingLevelsGenerator
 from ml_models.level_tracker import LevelTracker
 from backtesting.engine import BacktestEngine
 from ml_models.model_retraining_pipeline import ModelRetrainingPipeline
+from services.pattern_analyzer import PatternService
 
 
 app = FastAPI(title="NIFTY/SENSEX Levels Dashboard", version="1.0.0")
@@ -56,7 +57,9 @@ levels_generator = TradingLevelsGenerator()
 level_tracker = LevelTracker(db_path="data/trading_metrics.db")
 oc_feature_extractor = OptionChainFeatures(dhan_client)  # Real option chain features
 ob_feature_extractor = OrderBookFeatures()                # Order book imbalance features
+pattern_service = PatternService()                        # TA-Lib pattern analysis
 LEVEL_CACHE: Dict[str, Dict[str, Any]] = {}
+PATTERN_CACHE: Dict[str, Dict[str, Any]] = {}             # Cache for pattern analysis results
 ACTIVE_SIGNALS: Dict[str, Dict[str, Any]] = {}  # Track active signals for outcome checking
 HOLD_WINDOW_SECONDS = 15 * 60  # 15-minute cadence from server start
 
@@ -856,7 +859,10 @@ async def startup_event():
 
 @app.get("/")
 def index():
-    return FileResponse(STATIC_DIR / "index.html")
+    return FileResponse(
+        STATIC_DIR / "index.html",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
 
 
 @app.get("/api/health")
@@ -1655,7 +1661,22 @@ def levels(
     if ob_feature_extractor.has_data:
         ob_data = ob_feature_extractor.get_features()
 
-    result = levels_generator.calculate_levels(df, live_oc_data=live_oc_data, ob_features=ob_data)
+    # Run pattern analysis (TA-Lib candlestick + chart patterns)
+    pattern_data = None
+    try:
+        pat_context = {
+            'trend_direction': 'NEUTRAL',
+            'current_price': float(df["close"].iloc[-1]),
+            'nearest_support': float(df["low"].iloc[-20:].min()),
+            'nearest_resistance': float(df["high"].iloc[-20:].max()),
+            'atr': float((df["high"] - df["low"]).iloc[-14:].mean()),
+        }
+        pattern_data = pattern_service.analyze(df, context=pat_context)
+        PATTERN_CACHE[symbol.upper()] = pattern_data
+    except Exception as e:
+        logger.warning(f"Pattern analysis failed: {e}")
+
+    result = levels_generator.calculate_levels(df, live_oc_data=live_oc_data, ob_features=ob_data, pattern_data=pattern_data)
     result["symbol"] = symbol.upper()
     result["generated_at_utc"] = now.isoformat()
 
@@ -1719,6 +1740,73 @@ def signal_history(symbol: str = Query("NIFTY")):
         return {"symbol": symbol.upper(), "signals": rows}
     except Exception as e:
         return {"symbol": symbol.upper(), "signals": [], "error": str(e)}
+
+
+# ══════════════════════════════════════════════════════════════════
+# PATTERN ANALYSIS API
+# ══════════════════════════════════════════════════════════════════
+
+@app.get("/api/patterns")
+def get_patterns(symbol: str = Query("NIFTY"), fresh: bool = Query(False)):
+    """
+    Return full pattern analysis for the given symbol.
+    Includes TA-Lib candlestick patterns, chart patterns, scoring, and chart annotations.
+    
+    Query params:
+        symbol: NIFTY (default)
+        fresh:  If True, force re-analysis even if cache exists
+    """
+    sym = symbol.upper()
+
+    # Return cached result if available and fresh=False
+    if not fresh and sym in PATTERN_CACHE:
+        cached = PATTERN_CACHE[sym]
+        return {"symbol": sym, "status": "ok", **cached}
+
+    # Need to run fresh analysis — fetch OHLCV data
+    try:
+        instrument = InstrumentManager.get_instrument(sym)
+        if not instrument:
+            return {"symbol": sym, "status": "error", "error": f"Unknown symbol: {sym}"}
+
+        df = dhan_client.get_historical_candles(
+            security_id=instrument.security_id,
+            exchange_segment=instrument.exchange_segment,
+            instrument=instrument.instrument_type,
+            interval=5,
+            days=5,
+        )
+        df = _normalize_time_index(df, 5)
+
+        if df is None or df.empty or len(df) < 30:
+            return {"symbol": sym, "status": "error", "error": "Insufficient data for pattern analysis"}
+
+        pat_context = {
+            'trend_direction': 'NEUTRAL',
+            'current_price': float(df["close"].iloc[-1]),
+            'nearest_support': float(df["low"].iloc[-20:].min()),
+            'nearest_resistance': float(df["high"].iloc[-20:].max()),
+            'atr': float((df["high"] - df["low"]).iloc[-14:].mean()),
+        }
+        pattern_data = pattern_service.analyze(df, context=pat_context)
+
+        # Convert numpy types to native Python for JSON serialization
+        def _to_python(value):
+            if isinstance(value, np.generic):
+                return value.item()
+            if isinstance(value, dict):
+                return {k: _to_python(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return [_to_python(v) for v in value]
+            return value
+
+        pattern_data = _to_python(pattern_data)
+        PATTERN_CACHE[sym] = pattern_data
+        return {"symbol": sym, "status": "ok", **pattern_data}
+
+    except Exception as e:
+        logger.error(f"/api/patterns error: {e}")
+        return {"symbol": sym, "status": "error", "error": str(e)}
 
 
 # ══════════════════════════════════════════════════════════════════

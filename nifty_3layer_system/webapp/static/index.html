@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NIFTY/SENSEX Levels Dashboard</title>
-  <link rel="stylesheet" href="/static/styles.css?v=41" />
+  <link rel="stylesheet" href="/static/styles.css?v=43" />
   <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -73,6 +73,10 @@
             <span class="lb-oi-label">Flow</span>
             <span class="lb-oi-val" id="optFlow">--</span>
           </div>
+          <div class="lb-oi-item" title="Pattern Boost from TA-Lib candlestick + chart pattern analysis">
+            <span class="lb-oi-label">Pattern</span>
+            <span class="lb-oi-val" id="patBoostInline">--</span>
+          </div>
         </div>
         <div class="lb-note"><span id="note">--</span></div>
         <button id="refreshBtn" class="lb-gen-btn">⚡ Generate</button>
@@ -119,12 +123,14 @@
           <label class="ind-toggle"><input type="checkbox" id="togCpr" checked /><span class="dot cpr-dot"></span> CPR</label>
           <label class="ind-toggle"><input type="checkbox" id="togSR" checked /><span class="dot sr-dot"></span> S/R</label>
           <label class="ind-toggle"><input type="checkbox" id="togPrevDay" checked /><span class="dot prev-dot"></span> Prev Day</label>
+          <label class="ind-toggle"><input type="checkbox" id="togPatterns" checked /><span class="dot pat-dot"></span> Patterns</label>
         </div>
       </section>
 
       <aside class="sidebar">
         <div class="sidebar-tabs">
           <button class="sidebar-tab active" data-tab="options">Options</button>
+          <button class="sidebar-tab" data-tab="patterns">Patterns</button>
           <button class="sidebar-tab" data-tab="history">History</button>
         </div>
 
@@ -179,6 +185,44 @@
                 <span class="positions-total-val" id="totalPosPnl">0.00</span>
               </div>
             </div>
+          </section>
+        </div>
+
+        <!-- Tab: Patterns -->
+        <div class="tab-content" id="tab-patterns">
+          <section class="patterns-card">
+            <div class="pat-header">
+              <h2>Pattern Analysis</h2>
+              <span class="pat-direction-badge" id="patDirection">--</span>
+              <button id="patRefreshBtn" class="small-btn">Refresh</button>
+            </div>
+            <div class="pat-summary-row">
+              <div class="pat-summary-item">
+                <span class="pat-s-label">Score</span>
+                <span class="pat-s-val" id="patScore">--</span>
+              </div>
+              <div class="pat-summary-item">
+                <span class="pat-s-label">Boost</span>
+                <span class="pat-s-val" id="patBoost">--</span>
+              </div>
+              <div class="pat-summary-item">
+                <span class="pat-s-label">Total</span>
+                <span class="pat-s-val" id="patTotal">0</span>
+              </div>
+              <div class="pat-summary-item">
+                <span class="pat-s-label">High Rel.</span>
+                <span class="pat-s-val" id="patHighRel">0</span>
+              </div>
+            </div>
+            <div class="pat-section-label">Candlestick Patterns</div>
+            <div id="patCandlestickList" class="pat-list">
+              <div class="pat-empty">No patterns detected</div>
+            </div>
+            <div class="pat-section-label">Chart Patterns</div>
+            <div id="patChartList" class="pat-list">
+              <div class="pat-empty">No patterns detected</div>
+            </div>
+            <div class="pat-meta" id="patMeta">--</div>
           </section>
         </div>
 
@@ -326,6 +370,6 @@
 
   </div>
 
-  <script src="/static/app.js?v=41"></script>
+  <script src="/static/app.js?v=43"></script>
 </body>
 </html>
