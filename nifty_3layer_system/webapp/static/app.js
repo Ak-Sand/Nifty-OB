@@ -56,7 +56,7 @@ let prevDayLines = [];           // price lines for prev day high/low
 let cachedMarketInfo = null;     // cached /api/market-info response
 
 const IST_OFFSET = 19800;           // 5h30m in seconds
-const LEVEL_VALIDITY_MS = 15 * 60 * 1000;
+const LEVEL_VALIDITY_MS = 60 * 1000;  // 1-min auto-refresh for scalping
 
 // ── Sound alerts (Web Audio API — no external files needed) ──
 const _audioCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -643,9 +643,28 @@ async function fetchAndApplyLevels(symbol) {
 }
 
 async function generateLevels(symbol) {
-  setStatus('Generating levels...');
-  // Force clear the server-side level cache for this symbol by waiting for cadence
-  await fetchAndApplyLevels(symbol);
+  setStatus('Generating fresh levels...');
+  // Force bypass all caches — fresh candles + fresh levels
+  try {
+    const res = await fetch(`/api/levels?symbol=${symbol}&interval=${activeInterval}&days=5&force=true`);
+    if (!res.ok) return;
+    const lv = await res.json();
+    if (lv && lv.direction) {
+      lv.entry       = Number(lv.entry);
+      lv.exit_target = Number(lv.exit_target);
+      lv.stoploss    = Number(lv.stoploss);
+      if ([lv.entry, lv.exit_target, lv.stoploss].every(Number.isFinite)) {
+        setPriceLines(lv);
+      }
+      updateLevelsCard(lv);
+      setStatus(`✓ ${lv.direction === 'BUY' ? 'CALL' : 'PUT'} signal – Entry: ${lv.entry.toFixed(2)}`);
+    }
+    loadHistory(symbol);
+    fetchPatterns(symbol);
+  } catch (e) {
+    console.error('Generate fail:', e);
+    setStatus('Generation failed');
+  }
 }
 
 async function restoreCachedLevels(symbol) {

@@ -61,7 +61,7 @@ pattern_service = PatternService()                        # TA-Lib pattern analy
 LEVEL_CACHE: Dict[str, Dict[str, Any]] = {}
 PATTERN_CACHE: Dict[str, Dict[str, Any]] = {}             # Cache for pattern analysis results
 ACTIVE_SIGNALS: Dict[str, Dict[str, Any]] = {}  # Track active signals for outcome checking
-HOLD_WINDOW_SECONDS = 15 * 60  # 15-minute cadence from server start
+HOLD_WINDOW_SECONDS = 3 * 60  # 3-minute cadence — scalping needs faster refresh
 
 # ── Real-time option tick state ──
 _dhan_ws: Optional[DhanWebSocket] = None          # global reference to Dhan WS
@@ -1620,19 +1620,25 @@ def levels(
     symbol: str = Query("NIFTY"),
     interval: int = Query(5, ge=1, le=60),
     days: int = Query(5, ge=1, le=90),
+    force: bool = Query(False),
 ):
     instrument = InstrumentManager.get_instrument(symbol)
     if not instrument:
         raise HTTPException(status_code=400, detail=f"Unknown symbol: {symbol}")
 
     now = datetime.utcnow()
+    
+    # When force=true (Generate button), skip cache entirely and clear candle cache
+    if force:
+        dhan_client.clear_cache(pattern=f"candles_{instrument.security_id}")
+    
     cache_entry = LEVEL_CACHE.get(symbol.upper())
-    if cache_entry:
+    if cache_entry and not force:
         age = (now - cache_entry["generated_at"]).total_seconds()
         if age < HOLD_WINDOW_SECONDS:
             cached = cache_entry["data"].copy()
             cached["position_status"] = "HOLD"
-            cached["hold_reason"] = f"Within 15-min window; next refresh in {int(HOLD_WINDOW_SECONDS - age)}s"
+            cached["hold_reason"] = f"Within {HOLD_WINDOW_SECONDS//60}-min window; next refresh in {int(HOLD_WINDOW_SECONDS - age)}s"
             return cached
 
     df = dhan_client.get_historical_candles(

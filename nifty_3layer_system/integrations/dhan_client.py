@@ -215,7 +215,7 @@ class DhanAPIClient:
     def _get_cache(self, key: str) -> Optional[Dict]:
         """Get cached response if not expired"""
         if key in self._cache:
-            if time.time() - self._cache_ttl[key] < 300:  # 5 min TTL
+            if time.time() - self._cache_ttl[key] < 30:  # 30s TTL — scalping needs fresh data
                 logger.debug(f"Cache hit: {key}")
                 return self._cache[key]
             else:
