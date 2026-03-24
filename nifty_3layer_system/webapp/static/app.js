@@ -30,14 +30,10 @@ const statusText     = document.getElementById('statusText');
 const signalStrFill  = document.getElementById('signalStrFill');
 const signalStrVal   = document.getElementById('signalStrVal');
 const qtyInput       = document.getElementById('qtyInput');
-// Tier 1 intelligence DOM refs
-const intelRegimeEl  = document.getElementById('intelRegime');
-const intelADXEl     = document.getElementById('intelADX');
-const intelHurstEl   = document.getElementById('intelHurst');
-const intelVIXEl     = document.getElementById('intelVIX');
-const intelPOCEl     = document.getElementById('intelPOC');
-const intelVAHEl     = document.getElementById('intelVAH');
-const intelVALEl     = document.getElementById('intelVAL');
+// Tier 1 intelligence DOM refs (3 clear fields)
+const intelTrendEl   = document.getElementById('intelTrend');
+const intelVolEl     = document.getElementById('intelVol');
+const intelZoneEl    = document.getElementById('intelZone');
 
 // ── State ──
 let activeSymbol = sessionStorage.getItem('activeSymbol') || 'NIFTY';
@@ -447,34 +443,89 @@ function updateLevelsCard(levels) {
     updatePatternBoostInline({ pattern_boost: levels.pattern_boost });
   }
 
-  // ── Tier 1 Intelligence Row ──
-  if (intelRegimeEl) {
-    const regime = levels.regime || '--';
-    intelRegimeEl.textContent = regime;
-    // Color-code regime
-    const regimeColors = {
-      'TRENDING_UP': 'var(--green)', 'TRENDING_DOWN': 'var(--red)',
-      'RANGING': '#eab308', 'SQUEEZE': '#a855f7',
-      'ACCUMULATION': '#06b6d4', 'DISTRIBUTION': '#f97316',
-    };
-    intelRegimeEl.style.color = regimeColors[regime] || '#94a3b8';
+  // ── Tier 1 Intelligence Row (3 clear trader-friendly fields) ──
+  
+  // FIELD 1: TREND — combines regime + ADX into one readable label
+  if (intelTrendEl) {
+    const regime = levels.regime || '';
+    const adx = levels.adx != null ? parseFloat(levels.adx) : 0;
+    const hurst = levels.hurst != null ? parseFloat(levels.hurst) : 0.5;
+    
+    let trendLabel = '--';
+    let trendColor = '#94a3b8';
+    
+    if (regime === 'TRENDING_UP') {
+      trendLabel = adx > 40 ? 'Strong Uptrend ↑' : 'Uptrend ↑';
+      trendColor = 'var(--green)';
+    } else if (regime === 'TRENDING_DOWN') {
+      trendLabel = adx > 40 ? 'Strong Downtrend ↓' : 'Downtrend ↓';
+      trendColor = 'var(--red)';
+    } else if (regime === 'RANGING') {
+      trendLabel = 'Ranging ↔';
+      trendColor = '#eab308';
+    } else if (regime === 'SQUEEZE') {
+      trendLabel = 'Squeeze ⊡';
+      trendColor = '#a855f7';
+    } else if (regime === 'ACCUMULATION') {
+      trendLabel = 'Accumulating';
+      trendColor = '#06b6d4';
+    } else if (regime === 'DISTRIBUTION') {
+      trendLabel = 'Distributing';
+      trendColor = '#f97316';
+    }
+    
+    intelTrendEl.textContent = trendLabel;
+    intelTrendEl.style.color = trendColor;
   }
-  if (intelADXEl) intelADXEl.textContent = levels.adx != null ? parseFloat(levels.adx).toFixed(1) : '--';
-  if (intelHurstEl) {
-    const h = levels.hurst != null ? parseFloat(levels.hurst) : null;
-    intelHurstEl.textContent = h != null ? h.toFixed(2) : '--';
-    if (h != null) intelHurstEl.style.color = h > 0.55 ? 'var(--green)' : h < 0.45 ? 'var(--red)' : '#eab308';
+  
+  // FIELD 2: VOLATILITY — ATR-based vol regime
+  if (intelVolEl) {
+    const volLabel = levels.vol_label || levels.vol_regime || '--';
+    const volTrend = levels.vol_trend || '';
+    const volRegime = levels.vol_regime || '';
+    
+    let volText = volLabel;
+    if (volTrend === 'EXPANDING') volText += ' ▲';
+    else if (volTrend === 'CONTRACTING') volText += ' ▼';
+    
+    intelVolEl.textContent = volText;
+    const volColors = { 'LOW': 'var(--green)', 'NORMAL': '#22c55e', 'ELEVATED': '#eab308', 'EXTREME': 'var(--red)' };
+    intelVolEl.style.color = volColors[volRegime] || '#94a3b8';
   }
-  if (intelVIXEl) {
-    const vix = levels.vix;
-    const vr = levels.vol_regime || '';
-    intelVIXEl.textContent = vix ? `${parseFloat(vix).toFixed(1)} (${vr})` : '--';
-    const vixColors = { 'LOW': 'var(--green)', 'NORMAL': '#22c55e', 'ELEVATED': '#eab308', 'EXTREME': 'var(--red)' };
-    intelVIXEl.style.color = vixColors[vr] || '#94a3b8';
+  
+  // FIELD 3: VP ZONE — price position relative to volume profile POC
+  if (intelZoneEl) {
+    const poc = levels.poc != null ? parseFloat(levels.poc) : null;
+    const vah = levels.vah != null ? parseFloat(levels.vah) : null;
+    const val = levels.val != null ? parseFloat(levels.val) : null;
+    const price = levels.current_price ? parseFloat(levels.current_price) : null;
+    
+    let zoneLabel = '--';
+    let zoneColor = '#94a3b8';
+    
+    if (poc != null && price != null) {
+      const dist = Math.round(price - poc);
+      if (vah != null && price > vah) {
+        zoneLabel = `Above Value +${Math.round(price - vah)}`;
+        zoneColor = 'var(--green)';
+      } else if (val != null && price < val) {
+        zoneLabel = `Below Value ${Math.round(price - val)}`;
+        zoneColor = 'var(--red)';
+      } else if (Math.abs(dist) <= 10) {
+        zoneLabel = 'At POC ↔';
+        zoneColor = '#eab308';
+      } else if (dist > 0) {
+        zoneLabel = `POC +${dist}pts`;
+        zoneColor = '#22c55e';
+      } else {
+        zoneLabel = `POC ${dist}pts`;
+        zoneColor = '#f87171';
+      }
+    }
+    
+    intelZoneEl.textContent = zoneLabel;
+    intelZoneEl.style.color = zoneColor;
   }
-  if (intelPOCEl) intelPOCEl.textContent = levels.poc != null ? parseFloat(levels.poc).toFixed(1) : '--';
-  if (intelVAHEl) intelVAHEl.textContent = levels.vah != null ? parseFloat(levels.vah).toFixed(1) : '--';
-  if (intelVALEl) intelVALEl.textContent = levels.val != null ? parseFloat(levels.val).toFixed(1) : '--';
 
   lastLevels = levels;
   lastLevelGeneratedTime = Date.now();

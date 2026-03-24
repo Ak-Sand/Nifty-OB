@@ -1364,12 +1364,12 @@ body {
 .lb-val-zone   { border-left-color: rgba(255,255,255,0.1); }
 .lb-val-zone .lb-num   { color: var(--muted); font-size: 12px; }
 
-/* ── Intelligence Row (Regime / VIX / Volume Profile) ── */
+/* ── Intelligence Row (Trend / Volatility / VP Zone) ── */
 .lb-row3 {
   display: flex;
-  gap: 6px;
+  gap: 8px;
   margin-top: 6px;
-  padding: 4px 8px;
+  padding: 5px 10px;
   background: rgba(15, 23, 42, 0.5);
   border-radius: 6px;
   border: 1px solid rgba(148, 163, 184, 0.08);
@@ -1379,8 +1379,8 @@ body {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 1px;
-  padding: 2px 4px;
+  gap: 2px;
+  padding: 3px 6px;
 }
 .lb-intel-label {
   font-size: 9px;
@@ -1389,12 +1389,11 @@ body {
   color: var(--muted);
 }
 .lb-intel-val {
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 13px;
+  font-weight: 700;
   color: #94a3b8;
   white-space: nowrap;
 }
-.lb-intel-regime .lb-intel-val { font-weight: 700; font-size: 11px; }
 
 /* ── Qty selector ── */
 .oc-controls-row {

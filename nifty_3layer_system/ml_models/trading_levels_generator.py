@@ -195,11 +195,17 @@ class TradingLevelsGenerator:
         # 1. Market Regime Detection
         regime_data = self.regime_detector.classify(intel_df)
         
-        # 2. Volume Profile
-        vol_profile = self.volume_profile.build_profile(intel_df, lookback=100)
+        # 2. Volume Profile — today's data only for intraday relevance
+        today = pd.Timestamp.now().normalize()
+        today_df = intel_df[intel_df.index >= today] if hasattr(intel_df.index, 'date') else intel_df
+        if len(today_df) >= 15:
+            vol_profile = self.volume_profile.build_profile(today_df)
+        else:
+            # Early morning or insufficient data — use last 50 candles
+            vol_profile = self.volume_profile.build_profile(intel_df, lookback=50)
         
-        # 3. India VIX Analysis
-        vix_data = self.vix_analyzer.fetch_vix()
+        # 3. ATR-based Volatility Analysis (replaces broken VIX API)
+        vix_data = self.vix_analyzer.analyze(atr, current_price, intel_df)
         
         # ═══ REGIME-BASED TRADE FILTER ═══
         # If regime says don't trade, override with WAIT regardless of ML
@@ -262,8 +268,10 @@ class TradingLevelsGenerator:
                 'regime_note': regime_data.get('regime_note'),
                 'adx': regime_data.get('adx'),
                 'hurst': regime_data.get('hurst'),
-                'vix': vix_data.get('vix') if vix_data else None,
                 'vol_regime': vix_data.get('vol_regime') if vix_data else None,
+                'vol_label': vix_data.get('vol_label') if vix_data else None,
+                'vol_trend': vix_data.get('vol_trend') if vix_data else None,
+                'atr_pct': vix_data.get('atr_pct') if vix_data else None,
                 'poc': vol_profile.get('poc'),
                 'vah': vol_profile.get('vah'),
                 'val': vol_profile.get('val'),
@@ -331,8 +339,10 @@ class TradingLevelsGenerator:
                 'regime_note': regime_data.get('regime_note'),
                 'adx': regime_data.get('adx'),
                 'hurst': regime_data.get('hurst'),
-                'vix': vix_data.get('vix') if vix_data else None,
                 'vol_regime': vix_data.get('vol_regime') if vix_data else None,
+                'vol_label': vix_data.get('vol_label') if vix_data else None,
+                'vol_trend': vix_data.get('vol_trend') if vix_data else None,
+                'atr_pct': vix_data.get('atr_pct') if vix_data else None,
                 'poc': vol_profile.get('poc'),
                 'vah': vol_profile.get('vah'),
                 'val': vol_profile.get('val'),
@@ -373,9 +383,10 @@ class TradingLevelsGenerator:
         levels['adx'] = regime_data.get('adx')
         levels['hurst'] = regime_data.get('hurst')
         levels['is_squeeze'] = regime_data.get('is_squeeze', False)
-        levels['vix'] = vix_data.get('vix') if vix_data else None
         levels['vol_regime'] = vix_data.get('vol_regime') if vix_data else None
-        levels['vix_trend'] = vix_data.get('vix_trend') if vix_data else None
+        levels['vol_label'] = vix_data.get('vol_label') if vix_data else None
+        levels['vol_trend'] = vix_data.get('vol_trend') if vix_data else None
+        levels['atr_pct'] = vix_data.get('atr_pct') if vix_data else None
         levels['poc'] = vol_profile.get('poc')
         levels['vah'] = vol_profile.get('vah')
         levels['val'] = vol_profile.get('val')

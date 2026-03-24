@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NIFTY/SENSEX Levels Dashboard</title>
-  <link rel="stylesheet" href="/static/styles.css?v=45" />
+  <link rel="stylesheet" href="/static/styles.css?v=46" />
   <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -103,35 +103,19 @@
           <div><span class="lb-label">Zone</span><span class="lb-num" id="zone">--</span></div>
         </div>
       </div>
-      <!-- Row 3: Market Intelligence -->
+      <!-- Row 3: Market Intelligence (3 clear trader-friendly fields) -->
       <div class="lb-row3">
-        <div class="lb-intel lb-intel-regime">
-          <span class="lb-intel-label">Regime</span>
-          <span class="lb-intel-val" id="intelRegime">--</span>
+        <div class="lb-intel lb-intel-trend">
+          <span class="lb-intel-label">TREND</span>
+          <span class="lb-intel-val" id="intelTrend">--</span>
         </div>
-        <div class="lb-intel lb-intel-adx">
-          <span class="lb-intel-label">ADX</span>
-          <span class="lb-intel-val" id="intelADX">--</span>
+        <div class="lb-intel lb-intel-vol">
+          <span class="lb-intel-label">VOLATILITY</span>
+          <span class="lb-intel-val" id="intelVol">--</span>
         </div>
-        <div class="lb-intel lb-intel-hurst">
-          <span class="lb-intel-label">Hurst</span>
-          <span class="lb-intel-val" id="intelHurst">--</span>
-        </div>
-        <div class="lb-intel lb-intel-vix">
-          <span class="lb-intel-label">VIX</span>
-          <span class="lb-intel-val" id="intelVIX">--</span>
-        </div>
-        <div class="lb-intel lb-intel-poc">
-          <span class="lb-intel-label">POC</span>
-          <span class="lb-intel-val" id="intelPOC">--</span>
-        </div>
-        <div class="lb-intel lb-intel-vah">
-          <span class="lb-intel-label">VAH</span>
-          <span class="lb-intel-val" id="intelVAH">--</span>
-        </div>
-        <div class="lb-intel lb-intel-val">
-          <span class="lb-intel-label">VAL</span>
-          <span class="lb-intel-val" id="intelVAL">--</span>
+        <div class="lb-intel lb-intel-zone">
+          <span class="lb-intel-label">VP ZONE</span>
+          <span class="lb-intel-val" id="intelZone">--</span>
         </div>
       </div>
     </section>
@@ -401,6 +385,6 @@
 
   </div>
 
-  <script src="/static/app.js?v=45"></script>
+  <script src="/static/app.js?v=46"></script>
 </body>
 </html>
