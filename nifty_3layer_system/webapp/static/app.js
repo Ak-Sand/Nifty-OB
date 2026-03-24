@@ -30,6 +30,14 @@ const statusText     = document.getElementById('statusText');
 const signalStrFill  = document.getElementById('signalStrFill');
 const signalStrVal   = document.getElementById('signalStrVal');
 const qtyInput       = document.getElementById('qtyInput');
+// Tier 1 intelligence DOM refs
+const intelRegimeEl  = document.getElementById('intelRegime');
+const intelADXEl     = document.getElementById('intelADX');
+const intelHurstEl   = document.getElementById('intelHurst');
+const intelVIXEl     = document.getElementById('intelVIX');
+const intelPOCEl     = document.getElementById('intelPOC');
+const intelVAHEl     = document.getElementById('intelVAH');
+const intelVALEl     = document.getElementById('intelVAL');
 
 // ── State ──
 let activeSymbol = sessionStorage.getItem('activeSymbol') || 'NIFTY';
@@ -438,6 +446,35 @@ function updateLevelsCard(levels) {
   if (levels.pattern_boost !== undefined && levels.pattern_boost !== null) {
     updatePatternBoostInline({ pattern_boost: levels.pattern_boost });
   }
+
+  // ── Tier 1 Intelligence Row ──
+  if (intelRegimeEl) {
+    const regime = levels.regime || '--';
+    intelRegimeEl.textContent = regime;
+    // Color-code regime
+    const regimeColors = {
+      'TRENDING_UP': 'var(--green)', 'TRENDING_DOWN': 'var(--red)',
+      'RANGING': '#eab308', 'SQUEEZE': '#a855f7',
+      'ACCUMULATION': '#06b6d4', 'DISTRIBUTION': '#f97316',
+    };
+    intelRegimeEl.style.color = regimeColors[regime] || '#94a3b8';
+  }
+  if (intelADXEl) intelADXEl.textContent = levels.adx != null ? parseFloat(levels.adx).toFixed(1) : '--';
+  if (intelHurstEl) {
+    const h = levels.hurst != null ? parseFloat(levels.hurst) : null;
+    intelHurstEl.textContent = h != null ? h.toFixed(2) : '--';
+    if (h != null) intelHurstEl.style.color = h > 0.55 ? 'var(--green)' : h < 0.45 ? 'var(--red)' : '#eab308';
+  }
+  if (intelVIXEl) {
+    const vix = levels.vix;
+    const vr = levels.vol_regime || '';
+    intelVIXEl.textContent = vix ? `${parseFloat(vix).toFixed(1)} (${vr})` : '--';
+    const vixColors = { 'LOW': 'var(--green)', 'NORMAL': '#22c55e', 'ELEVATED': '#eab308', 'EXTREME': 'var(--red)' };
+    intelVIXEl.style.color = vixColors[vr] || '#94a3b8';
+  }
+  if (intelPOCEl) intelPOCEl.textContent = levels.poc != null ? parseFloat(levels.poc).toFixed(1) : '--';
+  if (intelVAHEl) intelVAHEl.textContent = levels.vah != null ? parseFloat(levels.vah).toFixed(1) : '--';
+  if (intelVALEl) intelVALEl.textContent = levels.val != null ? parseFloat(levels.val).toFixed(1) : '--';
 
   lastLevels = levels;
   lastLevelGeneratedTime = Date.now();

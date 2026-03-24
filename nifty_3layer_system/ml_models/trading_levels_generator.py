@@ -17,23 +17,23 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).parent.parent))
 
 from ml_models.live_predictor import LivePredictor
+from intelligence.regime_detector import RegimeDetector
+from intelligence.volume_profile import VolumeProfile
+from intelligence.vix_analyzer import VIXAnalyzer
 
 
 class TradingLevelsGenerator:
-    """Convert ML predictions into actual trading levels"""
+    """Convert ML predictions into actual trading levels with market-aware intelligence."""
     
-    def __init__(self, atr_multiplier: float = 1.5, buffer_pct: float = 0.05):
-        """
-        Initialize levels generator
-        
-        Args:
-            atr_multiplier: How many ATRs for SL (1.5 ATR = conservative)
-            buffer_pct: Buffer % for entry (0.05 = 0.05% above/below current)
-        """
+    def __init__(self, atr_multiplier: float = 1.5, dhan_client=None):
         self.predictor = LivePredictor()
         self.atr_multiplier = atr_multiplier
-        self.buffer_pct = buffer_pct
         self.ist = pytz.timezone('Asia/Kolkata')
+        
+        # Tier 1 intelligence engines
+        self.regime_detector = RegimeDetector()
+        self.volume_profile = VolumeProfile(num_bins=50)
+        self.vix_analyzer = VIXAnalyzer(dhan_client=dhan_client)
     
     def get_ist_time(self) -> str:
         """Get current time in IST"""
@@ -169,22 +169,14 @@ class TradingLevelsGenerator:
     def calculate_levels(self, df: pd.DataFrame, live_oc_data: dict = None, ob_features: dict = None, pattern_data: dict = None) -> Dict:
         """
         Convert ML prediction to trading levels WITH QUALITY FILTERS
-        
-        Args:
-            df: DataFrame with OHLCV data
-            live_oc_data: Real option chain features (PCR, max pain, OI)
-            ob_features: Order book imbalance features
-            pattern_data: Pattern analysis result from PatternService.analyze()
-        
-        Returns:
-            Dictionary with Level, Entry, Exit, SL, and metadata
+        + Market Regime + Volume Profile + VIX-adjusted sizing.
         """
         # Generate features for quality checks (keep raw df for predict_direction)
         df_raw = df.copy() if ('rsi' not in df.columns or 'ema_20' not in df.columns) else None
         if 'rsi' not in df.columns or 'ema_20' not in df.columns:
             df = self.predictor.fe.generate_all_features(df, live_oc_data=live_oc_data)
         
-        # Get ML prediction — pass RAW df so features are generated cleanly (not twice)
+        # Get ML prediction
         predict_input = df_raw if df_raw is not None else df
         ml_result = self.predictor.predict_direction(predict_input, live_oc_data=live_oc_data, ob_features=ob_features, pattern_data=pattern_data)
         
@@ -192,26 +184,47 @@ class TradingLevelsGenerator:
         current_price = df['close'].iloc[-1]
         atr = df['atr'].iloc[-1] if 'atr' in df.columns else (df['high'].iloc[-20:].mean() - df['low'].iloc[-20:].mean())
         
-        # Get recent high/low for zone
         recent_high = df['high'].iloc[-20:].max()
         recent_low = df['low'].iloc[-20:].min()
+        confidence = ml_result['confidence'] / 100
         
-        # Confidence-based risk/reward - convert from 0-100 to 0-1 scale
-        confidence = ml_result['confidence'] / 100  # Convert to decimal
+        # ═══ TIER 1 INTELLIGENCE ═══
+        # Use raw OHLCV (not feature-enriched df) for regime & profile analysis
+        intel_df = df_raw if df_raw is not None else df
         
-        # ========== NEUTRAL DIRECTION = WAIT (no clear trend) ==========
+        # 1. Market Regime Detection
+        regime_data = self.regime_detector.classify(intel_df)
+        
+        # 2. Volume Profile
+        vol_profile = self.volume_profile.build_profile(intel_df, lookback=100)
+        
+        # 3. India VIX Analysis
+        vix_data = self.vix_analyzer.fetch_vix()
+        
+        # ═══ REGIME-BASED TRADE FILTER ═══
+        # If regime says don't trade, override with WAIT regardless of ML
+        regime_blocked = False
+        if not regime_data.get('should_trade', True):
+            regime_blocked = True
+        if vix_data and not vix_data.get('trade_allowed', True):
+            regime_blocked = True
+        
+        # ========== NEUTRAL DIRECTION = WAIT ==========
         if ml_result['direction'] == 'NEUTRAL':
-            # Use probability bias to set correct level direction
-            # so chart lines (entry/target/SL) make sense visually
             is_bearish_bias = ml_result.get('down_probability', 50) > ml_result.get('up_probability', 50)
             bias_dir = 'SELL' if is_bearish_bias else 'BUY'
             
+            # Use volume profile for sensible levels even in WAIT
+            vp_levels = self.volume_profile.get_nearest_levels(current_price, vol_profile, bias_dir)
             if is_bearish_bias:
-                exit_target = round(current_price - atr * 1.5, 2)
-                stoploss = round(current_price + atr * 1.0, 2)
+                exit_target = round(vp_levels['target_level'], 2)
+                stoploss = round(vp_levels['sl_level'], 2)
             else:
-                exit_target = round(current_price + atr * 1.5, 2)
-                stoploss = round(current_price - atr * 1.0, 2)
+                exit_target = round(vp_levels['target_level'], 2)
+                stoploss = round(vp_levels['sl_level'], 2)
+            
+            risk = abs(current_price - stoploss)
+            reward = abs(exit_target - current_price)
             
             return {
                 'direction': bias_dir,
@@ -228,12 +241,12 @@ class TradingLevelsGenerator:
                 'entry': round(current_price, 2),
                 'exit_target': exit_target,
                 'stoploss': stoploss,
-                'risk_reward_ratio': 1.5,
+                'risk_reward_ratio': round(reward / (risk + 1e-10), 2),
                 'current_price': round(current_price, 2),
                 'atr': round(atr, 2),
                 'recent_20c_high': round(recent_high, 2),
                 'recent_20c_low': round(recent_low, 2),
-                'wait_reason': "No clear trend — EMAs not aligned. Waiting for trend.",
+                'wait_reason': f"No clear trend \u2014 EMAs not aligned. Regime: {regime_data['regime']}",
                 # Market data overlays
                 'oc_pcr': ml_result.get('oc_pcr'),
                 'oc_max_pain': ml_result.get('oc_max_pain'),
@@ -243,6 +256,17 @@ class TradingLevelsGenerator:
                 'pattern_direction': ml_result.get('pattern_direction'),
                 'pattern_score': ml_result.get('pattern_score'),
                 'pattern_summary': ml_result.get('pattern_summary'),
+                # Tier 1 intelligence overlays
+                'regime': regime_data.get('regime'),
+                'regime_strength': regime_data.get('regime_strength'),
+                'regime_note': regime_data.get('regime_note'),
+                'adx': regime_data.get('adx'),
+                'hurst': regime_data.get('hurst'),
+                'vix': vix_data.get('vix') if vix_data else None,
+                'vol_regime': vix_data.get('vol_regime') if vix_data else None,
+                'poc': vol_profile.get('poc'),
+                'vah': vol_profile.get('vah'),
+                'val': vol_profile.get('val'),
             }
         
         # ========== QUALITY FILTER CHECK ==========
@@ -250,8 +274,28 @@ class TradingLevelsGenerator:
         trend_strength = ml_result.get('trend_strength', 50)
         quality = self._check_signal_quality(df, ml_result['direction'], ml_result['confidence'], entry_quality, trend_strength, ml_result=ml_result)
         
-        if not quality['is_quality_signal']:
-            # Signal failed quality check - return WAIT
+        if not quality['is_quality_signal'] or regime_blocked:
+            # Signal failed quality check or regime blocked — WAIT
+            wait_reason = ''
+            if regime_blocked:
+                wait_reason = f"Regime: {regime_data['regime']} \u2014 {regime_data.get('regime_note', 'No trade')}"
+            else:
+                wait_reason = f"Low quality ({quality['quality_pct']:.0f}%): {'; '.join(quality['rejection_reasons'][:2])}"
+            
+            # Use volume profile for reference levels
+            vp_levels = self.volume_profile.get_nearest_levels(
+                current_price, vol_profile, ml_result['direction'])
+            
+            if ml_result['direction'] == 'BUY':
+                ref_target = round(vp_levels['target_level'], 2)
+                ref_sl = round(vp_levels['sl_level'], 2)
+            else:
+                ref_target = round(vp_levels['target_level'], 2)
+                ref_sl = round(vp_levels['sl_level'], 2)
+            
+            ref_risk = abs(current_price - ref_sl)
+            ref_reward = abs(ref_target - current_price)
+            
             return {
                 'direction': ml_result['direction'],
                 'action': 'WAIT',
@@ -261,64 +305,92 @@ class TradingLevelsGenerator:
                 'timestamp_ist': self.get_ist_time(),
                 'forecast_horizon': '15-30 minutes',
                 
-                # Quality info
                 'quality_score': quality['quality_pct'],
                 'quality_checks': quality['checks'],
                 'rejection_reasons': quality['rejection_reasons'],
                 
-                # Partial levels (for reference only, NOT tradable)
                 'level_zone': round(recent_low if ml_result['direction'] == 'BUY' else recent_high, 2),
                 'entry': round(current_price, 2),
-                'exit_target': round(current_price + atr * (1.5 if ml_result['direction'] == 'BUY' else -1.5), 2),
-                'stoploss': round(current_price - atr * (1.0 if ml_result['direction'] == 'BUY' else -1.0), 2),
-                'risk_reward_ratio': 1.5,
+                'exit_target': ref_target,
+                'stoploss': ref_sl,
+                'risk_reward_ratio': round(ref_reward / (ref_risk + 1e-10), 2),
                 
-                # Current market info
                 'current_price': round(current_price, 2),
                 'atr': round(atr, 2),
                 'recent_20c_high': round(recent_high, 2),
                 'recent_20c_low': round(recent_low, 2),
                 
-                # Reason
-                'wait_reason': f"Low quality signal ({quality['quality_pct']:.0f}%): {'; '.join(quality['rejection_reasons'][:2])}",
-                # Pattern analysis overlays
+                'wait_reason': wait_reason,
                 'pattern_boost': ml_result.get('pattern_boost', 0),
                 'pattern_direction': ml_result.get('pattern_direction'),
                 'pattern_score': ml_result.get('pattern_score'),
                 'pattern_summary': ml_result.get('pattern_summary'),
+                # Tier 1 intelligence
+                'regime': regime_data.get('regime'),
+                'regime_strength': regime_data.get('regime_strength'),
+                'regime_note': regime_data.get('regime_note'),
+                'adx': regime_data.get('adx'),
+                'hurst': regime_data.get('hurst'),
+                'vix': vix_data.get('vix') if vix_data else None,
+                'vol_regime': vix_data.get('vol_regime') if vix_data else None,
+                'poc': vol_profile.get('poc'),
+                'vah': vol_profile.get('vah'),
+                'val': vol_profile.get('val'),
             }
         
-        # ========== QUALITY PASSED - Generate levels ==========
+        # ========== QUALITY PASSED - Generate structure-aware levels ==========
+        
+        # Get structure levels from volume profile
+        vp_levels = self.volume_profile.get_nearest_levels(
+            current_price, vol_profile, ml_result['direction'])
+        
+        # Get VIX multipliers
+        sl_mult = vix_data.get('sl_multiplier', 1.0) if vix_data else 1.0
+        tgt_mult = vix_data.get('target_multiplier', 1.0) if vix_data else 1.0
+        
         if ml_result['direction'] == 'BUY':
             levels = self._calculate_buy_levels(
-                current_price, atr, recent_high, recent_low, confidence, ml_result
+                current_price, atr, recent_high, recent_low, confidence,
+                ml_result, vp_levels, sl_mult, tgt_mult
             )
         else:
             levels = self._calculate_sell_levels(
-                current_price, atr, recent_high, recent_low, confidence, ml_result
+                current_price, atr, recent_high, recent_low, confidence,
+                ml_result, vp_levels, sl_mult, tgt_mult
             )
         
-        # Add quality info to levels
+        # Add quality + intelligence overlays
         levels['quality_score'] = quality['quality_pct']
         levels['quality_checks'] = quality['checks']
-        # Add pattern analysis overlays
         levels['pattern_boost'] = ml_result.get('pattern_boost', 0)
         levels['pattern_direction'] = ml_result.get('pattern_direction')
         levels['pattern_score'] = ml_result.get('pattern_score')
         levels['pattern_summary'] = ml_result.get('pattern_summary')
+        # Tier 1 intelligence
+        levels['regime'] = regime_data.get('regime')
+        levels['regime_strength'] = regime_data.get('regime_strength')
+        levels['regime_note'] = regime_data.get('regime_note')
+        levels['adx'] = regime_data.get('adx')
+        levels['hurst'] = regime_data.get('hurst')
+        levels['is_squeeze'] = regime_data.get('is_squeeze', False)
+        levels['vix'] = vix_data.get('vix') if vix_data else None
+        levels['vol_regime'] = vix_data.get('vol_regime') if vix_data else None
+        levels['vix_trend'] = vix_data.get('vix_trend') if vix_data else None
+        levels['poc'] = vol_profile.get('poc')
+        levels['vah'] = vol_profile.get('vah')
+        levels['val'] = vol_profile.get('val')
         
         return levels
     
-    def _calculate_buy_levels(self, price, atr, high, low, confidence, ml_result) -> Dict:
-        """Calculate BUY setup levels using actual support/resistance"""
+    def _calculate_buy_levels(self, price, atr, high, low, confidence, ml_result,
+                               vp_levels: Dict = None, sl_mult: float = 1.0,
+                               tgt_mult: float = 1.0) -> Dict:
+        """Calculate BUY levels using volume profile structure + VIX scaling."""
         
-        # LEVEL (Zone): Support zone for potential bounce
-        level_zone = low  # Recent 20-candle low = support zone
-        
-        # ENTRY: At current price (no artificial buffer that creates false resistance)
         entry = round(price, 2)
         
-        # EXIT TARGET: Based on confidence
+        # ── TARGET: Structure-aware ──
+        # Start with ATR-based target, but CAP at next resistance (volume profile)
         if confidence >= 0.75:
             target_atr = atr * 2.5
         elif confidence >= 0.65:
@@ -326,22 +398,45 @@ class TradingLevelsGenerator:
         else:
             target_atr = atr * 1.5
         
-        exit_price = entry + target_atr
+        target_atr *= tgt_mult  # VIX adjustment
+        atr_target = entry + target_atr
         
-        # STOPLOSS: Below recent support (not arbitrary ATR distance)
-        # Use the lower of: ATR-based SL or distance to support zone
-        atr_sl = entry - (atr * self.atr_multiplier)
-        support_sl = low - (atr * 0.3)  # Slightly below support
-        sl_price = max(atr_sl, support_sl)  # Tighter SL (closer to entry)
+        # If volume profile resistance is closer, use it (don't fight the wall)
+        if vp_levels and vp_levels['resistance'] > entry:
+            structure_target = vp_levels['resistance']
+            # Use the CLOSER of ATR target or structure resistance
+            # But ensure minimum 1:1 R:R is still achievable
+            exit_price = min(atr_target, structure_target)
+        else:
+            exit_price = atr_target
         
-        # Cap SL at 25 points max
-        if entry - sl_price > 25:
-            sl_price = entry - 25
+        # ── STOPLOSS: Behind structure support ──
+        # Place SL behind the nearest volume support, not arbitrary ATR
+        atr_sl = entry - (atr * self.atr_multiplier * sl_mult)
         
-        # Risk/Reward Ratio
+        if vp_levels and vp_levels['support'] < entry:
+            structure_sl = vp_levels['support'] - (atr * 0.2)  # Below structure
+            # Use structure SL if it's tighter than ATR SL
+            sl_price = max(structure_sl, atr_sl)
+        else:
+            support_sl = low - (atr * 0.3)
+            sl_price = max(atr_sl, support_sl)
+        
+        # Dynamic SL cap based on VIX (not hard 25)
+        max_sl = atr * 2.5 * sl_mult  # ~2.5 ATR max, scaled by VIX
+        max_sl = max(max_sl, 15)  # At least 15 points
+        if entry - sl_price > max_sl:
+            sl_price = entry - max_sl
+        
+        # Ensure minimum R:R of 1.0
         risk = entry - sl_price
         reward = exit_price - entry
+        if reward < risk and risk > 0:
+            exit_price = entry + risk  # Force at least 1:1
+            reward = risk
+        
         rr_ratio = reward / risk if risk > 0 else 0
+        level_zone = vp_levels['support'] if vp_levels else low
         
         return {
             'direction': 'BUY',
@@ -351,14 +446,10 @@ class TradingLevelsGenerator:
             'action': ml_result['action'],
             'timestamp_ist': self.get_ist_time(),
             'forecast_horizon': '15-30 minutes',
-            
-            # TRADING LEVELS
             'level_zone': round(level_zone, 2),
             'entry': round(entry, 2),
             'exit_target': round(exit_price, 2),
             'stoploss': round(sl_price, 2),
-            
-            # METRICS
             'current_price': round(price, 2),
             'atr': round(atr, 2),
             'risk_per_trade': round(risk, 2),
@@ -366,24 +457,20 @@ class TradingLevelsGenerator:
             'risk_reward_ratio': round(rr_ratio, 2),
             'recent_20c_high': round(high, 2),
             'recent_20c_low': round(low, 2),
-            
-            # SIGNALS
-            'zone_description': f"Support zone between {round(low, 2)} - {round(level_zone + (atr*0.5), 2)}",
-            'entry_description': f"Buy on touch of {round(level_zone, 2)} or break above {round(entry, 2)}",
-            'exit_description': f"Take profit at {round(exit_price, 2)} (target {round(target_atr, 2)} points)",
-            'sl_description': f"Stop loss at {round(sl_price, 2)} (risk {round(risk, 2)} points)"
+            'zone_description': f"VP Support {round(level_zone, 2)} | POC {vp_levels['poc'] if vp_levels else '--'}",
+            'entry_description': f"Buy at {round(entry, 2)}",
+            'exit_description': f"Target {round(exit_price, 2)} ({round(reward, 1)}pts)",
+            'sl_description': f"SL {round(sl_price, 2)} ({round(risk, 1)}pts)"
         }
     
-    def _calculate_sell_levels(self, price, atr, high, low, confidence, ml_result) -> Dict:
-        """Calculate SELL setup levels using actual support/resistance"""
+    def _calculate_sell_levels(self, price, atr, high, low, confidence, ml_result,
+                                vp_levels: Dict = None, sl_mult: float = 1.0,
+                                tgt_mult: float = 1.0) -> Dict:
+        """Calculate SELL levels using volume profile structure + VIX scaling."""
         
-        # LEVEL (Zone): Resistance zone for potential pullback
-        level_zone = high  # Recent 20-candle high = resistance zone
-        
-        # ENTRY: At current price (no artificial buffer)
         entry = round(price, 2)
         
-        # EXIT TARGET: Based on confidence
+        # ── TARGET: Structure-aware ──
         if confidence >= 0.75:
             target_atr = atr * 2.5
         elif confidence >= 0.65:
@@ -391,21 +478,41 @@ class TradingLevelsGenerator:
         else:
             target_atr = atr * 1.5
         
-        exit_price = entry - target_atr
+        target_atr *= tgt_mult  # VIX adjustment
+        atr_target = entry - target_atr
         
-        # STOPLOSS: Above recent resistance
-        atr_sl = entry + (atr * self.atr_multiplier)
-        resistance_sl = high + (atr * 0.3)  # Slightly above resistance
-        sl_price = min(atr_sl, resistance_sl)  # Tighter SL
+        # Cap at next volume support (don't fight the floor)
+        if vp_levels and vp_levels['support'] < entry:
+            structure_target = vp_levels['support']
+            exit_price = max(atr_target, structure_target)
+        else:
+            exit_price = atr_target
         
-        # Cap SL at 25 points max
-        if sl_price - entry > 25:
-            sl_price = entry + 25
+        # ── STOPLOSS: Above structure resistance ──
+        atr_sl = entry + (atr * self.atr_multiplier * sl_mult)
         
-        # Risk/Reward Ratio
+        if vp_levels and vp_levels['resistance'] > entry:
+            structure_sl = vp_levels['resistance'] + (atr * 0.2)
+            sl_price = min(structure_sl, atr_sl)
+        else:
+            resistance_sl = high + (atr * 0.3)
+            sl_price = min(atr_sl, resistance_sl)
+        
+        # Dynamic SL cap
+        max_sl = atr * 2.5 * sl_mult
+        max_sl = max(max_sl, 15)
+        if sl_price - entry > max_sl:
+            sl_price = entry + max_sl
+        
+        # Ensure minimum R:R of 1.0
         risk = sl_price - entry
         reward = entry - exit_price
+        if reward < risk and risk > 0:
+            exit_price = entry - risk
+            reward = risk
+        
         rr_ratio = reward / risk if risk > 0 else 0
+        level_zone = vp_levels['resistance'] if vp_levels else high
         
         return {
             'direction': 'SELL',
@@ -415,14 +522,10 @@ class TradingLevelsGenerator:
             'action': ml_result['action'],
             'timestamp_ist': self.get_ist_time(),
             'forecast_horizon': '15-30 minutes',
-            
-            # TRADING LEVELS
             'level_zone': round(level_zone, 2),
             'entry': round(entry, 2),
             'exit_target': round(exit_price, 2),
             'stoploss': round(sl_price, 2),
-            
-            # METRICS
             'current_price': round(price, 2),
             'atr': round(atr, 2),
             'risk_per_trade': round(risk, 2),
@@ -430,12 +533,10 @@ class TradingLevelsGenerator:
             'risk_reward_ratio': round(rr_ratio, 2),
             'recent_20c_high': round(high, 2),
             'recent_20c_low': round(low, 2),
-            
-            # SIGNALS
-            'zone_description': f"Resistance zone between {round(high - (atr*0.5), 2)} - {round(level_zone, 2)}",
-            'entry_description': f"Sell on touch of {round(level_zone, 2)} or break below {round(entry, 2)}",
-            'exit_description': f"Take profit at {round(exit_price, 2)} (target {round(target_atr, 2)} points)",
-            'sl_description': f"Stop loss at {round(sl_price, 2)} (risk {round(risk, 2)} points)"
+            'zone_description': f"VP Resistance {round(level_zone, 2)} | POC {vp_levels['poc'] if vp_levels else '--'}",
+            'entry_description': f"Sell at {round(entry, 2)}",
+            'exit_description': f"Target {round(exit_price, 2)} ({round(reward, 1)}pts)",
+            'sl_description': f"SL {round(sl_price, 2)} ({round(risk, 1)}pts)"
         }
     
     def format_for_display(self, levels: Dict) -> str:

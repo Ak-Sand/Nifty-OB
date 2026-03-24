@@ -53,7 +53,7 @@ except Exception as e:
     print(f"DhanAPIClient type: {type(dhan_client)}")
     raise
 
-levels_generator = TradingLevelsGenerator()
+levels_generator = TradingLevelsGenerator(dhan_client=dhan_client)
 level_tracker = LevelTracker(db_path="data/trading_metrics.db")
 oc_feature_extractor = OptionChainFeatures(dhan_client)  # Real option chain features
 ob_feature_extractor = OrderBookFeatures()                # Order book imbalance features
