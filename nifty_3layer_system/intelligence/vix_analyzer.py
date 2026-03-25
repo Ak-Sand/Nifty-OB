@@ -136,23 +136,26 @@ class VIXAnalyzer:
                 'trade_allowed': True,
             }
         elif atr_pct < 0.30:
-            # Elevated — wider SL needed, shorter target
+            # Elevated — widen BOTH SL and target symmetrically
+            # Bigger vol → bigger moves both directions → scale equally
+            # Risk management via position_scale, NOT R:R squishing
             adjust = 1.0 + (atr_pct - 0.18) * 3.0  # Linear scale 1.0 → 1.36
+            capped = min(adjust, 1.5)
             return {
                 'vol_regime': 'ELEVATED',
                 'vol_label': 'High Vol',
-                'sl_multiplier': min(adjust, 1.5),
-                'target_multiplier': max(1.0 / adjust, 0.7),
+                'sl_multiplier': capped,
+                'target_multiplier': capped,       # Symmetric — don't crush R:R
                 'position_scale': max(1.0 / adjust, 0.6),
                 'trade_allowed': True,
             }
         else:
-            # Extreme — skip or tiny position
+            # Extreme — tiny position, symmetric scaling
             return {
                 'vol_regime': 'EXTREME',
                 'vol_label': 'Extreme',
                 'sl_multiplier': 1.8,
-                'target_multiplier': 0.6,
+                'target_multiplier': 1.8,           # Symmetric — same logic
                 'position_scale': 0.3,
                 'trade_allowed': vol_trend != 'EXPANDING',
             }

@@ -232,11 +232,15 @@ class VolumeProfile:
         nearest_support = below[-1] if below else val
         nearest_resistance = above[0] if above else vah
         
+        # Track whether levels are real VP nodes or synthetic placeholders
+        is_synthetic = False
+        
         # Edge case: price outside profile range — ensure support < resistance
         if nearest_support >= nearest_resistance:
             spread = vah - val if vah > val else 20  # fallback 20pts
             nearest_support = current_price - spread * 0.4
             nearest_resistance = current_price + spread * 0.4
+            is_synthetic = True
         
         if direction == 'BUY':
             target_level = nearest_resistance
@@ -251,4 +255,5 @@ class VolumeProfile:
             'target_level': round(target_level, 2),
             'sl_level': round(sl_level, 2),
             'poc': round(poc, 2),
+            'is_synthetic': is_synthetic,
         }
