@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NIFTY/SENSEX Levels Dashboard</title>
-  <link rel="stylesheet" href="/static/styles.css?v=46" />
+  <link rel="stylesheet" href="/static/styles.css?v=47" />
   <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -146,6 +146,7 @@
         <div class="sidebar-tabs">
           <button class="sidebar-tab active" data-tab="options">Options</button>
           <button class="sidebar-tab" data-tab="patterns">Patterns</button>
+          <button class="sidebar-tab" data-tab="news">News</button>
           <button class="sidebar-tab" data-tab="history">History</button>
         </div>
 
@@ -238,6 +239,49 @@
               <div class="pat-empty">No patterns detected</div>
             </div>
             <div class="pat-meta" id="patMeta">--</div>
+          </section>
+        </div>
+
+        <!-- Tab: News & Sentiment -->
+        <div class="tab-content" id="tab-news">
+          <section class="news-card">
+            <div class="news-header">
+              <h2>Market News</h2>
+              <div class="news-mood-badge" id="newsMoodBadge" title="Aggregate market mood from recent news">
+                <span class="news-mood-icon" id="newsMoodIcon">⚪</span>
+                <span class="news-mood-label" id="newsMoodLabel">--</span>
+                <span class="news-mood-score" id="newsMoodScore"></span>
+              </div>
+              <button id="newsRefreshBtn" class="small-btn">Refresh</button>
+            </div>
+            <div class="news-mood-bar">
+              <div class="news-mood-meter">
+                <div class="news-mood-fill-bear" id="newsBearFill" style="width:0%"></div>
+                <div class="news-mood-fill-bull" id="newsBullFill" style="width:0%"></div>
+                <div class="news-mood-needle" id="newsMoodNeedle" style="left:50%"></div>
+              </div>
+              <div class="news-mood-labels">
+                <span class="bear-label">Bearish</span>
+                <span class="neutral-label">Neutral</span>
+                <span class="bull-label">Bullish</span>
+              </div>
+            </div>
+            <div class="news-stats-row">
+              <span class="news-stat" id="newsBullPct" title="Bullish news %">🟢 --%</span>
+              <span class="news-stat" id="newsNeutralPct" title="Neutral news %">⚪ --%</span>
+              <span class="news-stat" id="newsBearPct" title="Bearish news %">🔴 --%</span>
+              <span class="news-stat" id="newsHighImpact" title="High impact news count">⚡ 0</span>
+              <span class="news-stat news-meta" id="newsLastRefresh">Updated: --</span>
+            </div>
+            <div class="news-filter-row">
+              <button class="news-filter active" data-filter="all">All</button>
+              <button class="news-filter" data-filter="HIGH">⚡ High</button>
+              <button class="news-filter" data-filter="BULLISH">🟢 Bull</button>
+              <button class="news-filter" data-filter="BEARISH">🔴 Bear</button>
+            </div>
+            <div id="newsList" class="news-list">
+              <div class="news-empty">Loading news...</div>
+            </div>
           </section>
         </div>
 
@@ -385,6 +429,6 @@
 
   </div>
 
-  <script src="/static/app.js?v=46"></script>
+  <script src="/static/app.js?v=47"></script>
 </body>
 </html>

@@ -28,6 +28,7 @@ from ml_models.level_tracker import LevelTracker
 from backtesting.engine import BacktestEngine
 from ml_models.model_retraining_pipeline import ModelRetrainingPipeline
 from services.pattern_analyzer import PatternService
+from intelligence.news_agent import get_news_agent, NewsAgent
 
 
 app = FastAPI(title="NIFTY/SENSEX Levels Dashboard", version="1.0.0")
@@ -85,6 +86,9 @@ _POSITION_RISK: Dict[int, dict] = {}
 _RETRAIN_STATUS: Dict = {"last_run": None, "running": False, "result": None, "schedule": "09:00"}
 _BACKTEST_CACHE: Dict = {}  # symbol → last backtest result
 _OI_SNAPSHOTS: list = []    # recent OI snapshots for heatmap (max 30)
+
+# ── News Agent State ──
+_NEWS_ALERTED_URLS: set = set()  # URLs already sent to Telegram (avoid duplicate alerts)
 
 # ── Lot size lookup from Dhan security master ──
 _LOT_SIZE_MAP: Dict[str, int] = {}  # security_id (str) → lot_size
@@ -855,6 +859,7 @@ async def startup_event():
     asyncio.create_task(_auto_sl_target_worker())
     asyncio.create_task(_model_retrain_scheduler())
     asyncio.create_task(_oi_snapshot_collector())
+    asyncio.create_task(_news_refresh_worker())
 
 
 @app.get("/")
@@ -868,6 +873,51 @@ def index():
 @app.get("/api/health")
 def health():
     return {"status": "ok", "timestamp": datetime.utcnow().isoformat()}
+
+
+# ══════════════════════════════════════════════════════════════════
+# NEWS AGENT API
+# ══════════════════════════════════════════════════════════════════
+
+@app.get("/api/news")
+def get_news(force: bool = Query(False)):
+    """Get latest market news with sentiment analysis."""
+    try:
+        agent = get_news_agent()
+        return agent.get_news(force_refresh=force)
+    except Exception as e:
+        logger.error(f"News API error: {e}")
+        return {"news": [], "mood": {"score": 0, "label": "NEUTRAL"}, "error": str(e)}
+
+
+async def _news_refresh_worker():
+    """Background task: refresh news every 10 minutes, send Telegram for high-impact."""
+    global _NEWS_ALERTED_URLS
+    await asyncio.sleep(15)  # Let other services start first
+    agent = get_news_agent()
+    logger.info("[News Worker] Started — refreshing every 10 minutes")
+    while True:
+        try:
+            new_high_impact = await asyncio.get_event_loop().run_in_executor(
+                None, agent._refresh
+            )
+            # Telegram alerts for new high-impact news
+            if new_high_impact:
+                for item in new_high_impact:
+                    if item.url not in _NEWS_ALERTED_URLS:
+                        _NEWS_ALERTED_URLS.add(item.url)
+                        emoji = "🟢" if item.sentiment == "BULLISH" else "🔴" if item.sentiment == "BEARISH" else "⚪"
+                        msg = (f"📰 <b>Market News ({item.impact})</b>\n"
+                               f"{emoji} {item.sentiment} ({item.sentiment_score:+.2f})\n"
+                               f"{item.title}\n"
+                               f"<i>{item.source} · {item.published}</i>")
+                        asyncio.create_task(_send_telegram(msg))
+                # Keep alerted URLs bounded (last 200)
+                if len(_NEWS_ALERTED_URLS) > 200:
+                    _NEWS_ALERTED_URLS = set(list(_NEWS_ALERTED_URLS)[-100:])
+        except Exception as e:
+            logger.debug(f"News refresh error: {e}")
+        await asyncio.sleep(600)  # 10 minutes
 
 
 # ══════════════════════════════════════════════════════════════════

@@ -14,3 +14,7 @@ uvicorn>=0.27.0
 # ML dependencies
 xgboost>=1.7.0
 scikit-learn>=1.0.0
+
+# News agent dependencies
+vaderSentiment>=3.3.2
+feedparser>=6.0.0

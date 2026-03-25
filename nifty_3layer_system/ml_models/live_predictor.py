@@ -226,12 +226,29 @@ class LivePredictor:
                     pattern_boost *= 1.2
             
             # === COMBINED CONFIDENCE ===
+            # === NEWS SENTIMENT BOOST/PENALTY ===
+            news_boost = 0
+            try:
+                from intelligence.news_agent import get_news_agent
+                news_score, news_label = get_news_agent().get_mood_score()
+                # news_score: -1.0 to +1.0
+                if direction == "BUY" and news_score > 0.1:
+                    news_boost = min(news_score * 8, 6)    # Up to +6
+                elif direction == "SELL" and news_score < -0.1:
+                    news_boost = min(abs(news_score) * 8, 6)
+                elif direction == "BUY" and news_score < -0.3:
+                    news_boost = max(news_score * 5, -5)   # Penalty up to -5
+                elif direction == "SELL" and news_score > 0.3:
+                    news_boost = max(-news_score * 5, -5)
+            except Exception:
+                news_boost = 0
+
             if direction == "NEUTRAL":
                 confidence = entry_quality * 0.3
                 action = "WAIT"
             else:
                 base_confidence = (trend_strength * 0.35 + entry_quality * 0.55)
-                confidence = base_confidence + oc_boost + ob_boost + pattern_boost
+                confidence = base_confidence + oc_boost + ob_boost + pattern_boost + news_boost
                 confidence = max(0, min(confidence, 100))
                 
                 # Only trade if both trend and timing agree
@@ -271,16 +288,19 @@ class LivePredictor:
                 'pattern_direction': pattern_data.get('pattern_direction') if pattern_data else None,
                 'pattern_score': pattern_data.get('pattern_score') if pattern_data else None,
                 'pattern_summary': pattern_data.get('summary') if pattern_data else None,
+                # News sentiment overlay
+                'news_boost': round(news_boost, 1),
             }
             
             # Log with market data context
             oc_str = f" | PCR: {live_oc_data['pcr']}" if live_oc_data and live_oc_data.get('pcr') else ""
             ob_str = f" | OB: {ob_features['ob_bid_ask_imbalance']:+.2f}" if ob_features and ob_features.get('ob_bid_ask_imbalance') else ""
             pat_str = f" | PAT: {pattern_boost:+.1f} ({pattern_data.get('pattern_direction', 'N/A')})" if pattern_data and pattern_boost else ""
+            news_str = f" | NEWS: {news_boost:+.1f}" if news_boost else ""
             logger.info(
                 f"Prediction: {direction} | Trend: {trend_strength:.0f}% | "
                 f"Entry Quality: {entry_quality:.0f}% | Confidence: {confidence:.0f}% | "
-                f"Action: {action}{oc_str}{ob_str}{pat_str}"
+                f"Action: {action}{oc_str}{ob_str}{pat_str}{news_str}"
             )
             
             return result

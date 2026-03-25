@@ -1005,6 +1005,7 @@ function activateTab(tabName, skipStorage) {
 
   if (tabName === 'history') loadHistory(activeSymbol);
   if (tabName === 'patterns') fetchPatterns(activeSymbol);
+  if (tabName === 'news') loadNews();
   if (tabName === 'options') {
     loadExpiries(activeSymbol);
     loadPositions();
@@ -1017,6 +1018,137 @@ function activateTab(tabName, skipStorage) {
 document.querySelectorAll('.sidebar-tab').forEach(tab => {
   tab.addEventListener('click', () => activateTab(tab.dataset.tab));
 });
+
+// ══════════════════════════════════════════════════════════════════
+// NEWS & SENTIMENT
+// ══════════════════════════════════════════════════════════════════
+let _newsData = null;
+let _newsFilter = 'all';
+
+async function loadNews(force = false) {
+  const list = document.getElementById('newsList');
+  try {
+    const res = await fetch(`/api/news${force ? '?force=true' : ''}`);
+    _newsData = await res.json();
+    if (_newsData.error) {
+      list.innerHTML = '<div class="news-empty">Failed to load news</div>';
+      return;
+    }
+    updateNewsMood(_newsData.mood);
+    updateNewsStats(_newsData);
+    renderNewsList();
+  } catch (e) {
+    list.innerHTML = '<div class="news-empty">Failed to load news</div>';
+  }
+}
+
+function updateNewsMood(mood) {
+  if (!mood) return;
+  const badge = document.getElementById('newsMoodBadge');
+  const icon = document.getElementById('newsMoodIcon');
+  const label = document.getElementById('newsMoodLabel');
+  const score = document.getElementById('newsMoodScore');
+  const needle = document.getElementById('newsMoodNeedle');
+  const bearFill = document.getElementById('newsBearFill');
+  const bullFill = document.getElementById('newsBullFill');
+
+  badge.className = 'news-mood-badge ' + mood.label.toLowerCase();
+  icon.textContent = mood.label === 'BULLISH' ? '🟢' : mood.label === 'BEARISH' ? '🔴' : '⚪';
+  label.textContent = mood.label;
+  score.textContent = `(${mood.score >= 0 ? '+' : ''}${mood.score.toFixed(2)})`;
+
+  // Needle position: score -1 to +1 → left 0% to 100%
+  const pct = ((mood.score + 1) / 2) * 100;
+  needle.style.left = pct + '%';
+
+  // Fill bars
+  if (mood.score < 0) {
+    bearFill.style.width = (Math.abs(mood.score) * 50) + '%';
+    bullFill.style.width = '0%';
+  } else {
+    bearFill.style.width = '0%';
+    bullFill.style.width = (mood.score * 50) + '%';
+  }
+}
+
+function updateNewsStats(data) {
+  const mood = data.mood || {};
+  document.getElementById('newsBullPct').textContent = `🟢 ${mood.bullish_pct || 0}%`;
+  document.getElementById('newsNeutralPct').textContent = `⚪ ${mood.neutral_pct || 0}%`;
+  document.getElementById('newsBearPct').textContent = `🔴 ${mood.bearish_pct || 0}%`;
+  document.getElementById('newsHighImpact').textContent = `⚡ ${mood.high_impact_count || 0}`;
+  document.getElementById('newsLastRefresh').textContent = `Updated: ${data.last_refresh || '--'}`;
+}
+
+function renderNewsList() {
+  const list = document.getElementById('newsList');
+  if (!_newsData || !_newsData.news || _newsData.news.length === 0) {
+    list.innerHTML = '<div class="news-empty">No market news found</div>';
+    return;
+  }
+
+  let items = _newsData.news;
+  // Apply filter
+  if (_newsFilter === 'HIGH') {
+    items = items.filter(n => n.impact === 'HIGH');
+  } else if (_newsFilter === 'BULLISH') {
+    items = items.filter(n => n.sentiment === 'BULLISH');
+  } else if (_newsFilter === 'BEARISH') {
+    items = items.filter(n => n.sentiment === 'BEARISH');
+  }
+
+  if (items.length === 0) {
+    list.innerHTML = '<div class="news-empty">No news matching filter</div>';
+    return;
+  }
+
+  list.innerHTML = items.map(n => {
+    const sentClass = n.sentiment.toLowerCase();
+    const isHigh = n.impact === 'HIGH';
+    const impactHtml = n.impact !== 'LOW' ?
+      `<span class="news-item-impact ${n.impact.toLowerCase()}">${n.impact}</span>` : '';
+    const timeStr = n.published ? n.published.split(' ')[1] || n.published : '';
+
+    return `
+      <div class="news-item${isHigh ? ' high-impact' : ''}">
+        <div class="news-item-title">
+          <a href="${n.url}" target="_blank" rel="noopener">${escapeHtml(n.title)}</a>
+        </div>
+        <div class="news-item-meta">
+          <span class="news-sentiment-dot ${sentClass}"></span>
+          <span class="news-item-source">${escapeHtml(n.source)}</span>
+          <span class="news-item-time">${timeStr}</span>
+          ${n.category ? `<span class="news-item-category">${escapeHtml(n.category)}</span>` : ''}
+          ${impactHtml}
+        </div>
+      </div>`;
+  }).join('');
+}
+
+function escapeHtml(str) {
+  const d = document.createElement('div');
+  d.textContent = str;
+  return d.innerHTML;
+}
+
+// News filter buttons
+document.querySelectorAll('.news-filter').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.news-filter').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    _newsFilter = btn.dataset.filter;
+    renderNewsList();
+  });
+});
+
+// News refresh button
+document.getElementById('newsRefreshBtn')?.addEventListener('click', () => loadNews(true));
+
+// Auto-refresh news every 10 minutes
+setInterval(() => {
+  const activeTab = sessionStorage.getItem('activeTab');
+  if (activeTab === 'news') loadNews();
+}, 600000);
 
 // ══════════════════════════════════════════════════════════════════
 // STATS
