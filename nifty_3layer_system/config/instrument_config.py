@@ -63,8 +63,8 @@ INSTRUMENTS: Dict[str, InstrumentConfig] = {
     "BANKNIFTY": InstrumentConfig(
         name="BANKNIFTY",
         symbol="BANKNIFTY",
-        security_id="99926000",
-        exchange_segment="NSE_FO",
+        security_id="25",
+        exchange_segment="IDX_I",
         instrument_type="OPTIDX",
         strike_rounding=100.0,  # 100pt strikes
         lot_size=1,

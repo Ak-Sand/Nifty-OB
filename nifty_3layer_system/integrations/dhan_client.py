@@ -38,6 +38,7 @@ class DhanConfig:
     @staticmethod
     def from_env() -> 'DhanConfig':
         """Load config from environment variables"""
+        load_dotenv(override=True)
         required_vars = ['DHAN_CLIENT_ID', 'DHAN_API_KEY', 'DHAN_API_SECRET', 'DHAN_ACCESS_TOKEN']
         missing = [v for v in required_vars if not os.getenv(v)]
         
@@ -61,6 +62,20 @@ class DhanConfig:
             ws_url=os.getenv('DHAN_WS_URL', 'wss://api-feed.dhan.co?version=2'),
             token_expiry=token_expiry
         )
+
+    def refresh_from_env(self) -> bool:
+        """Refresh in-memory config from .env and report whether credentials changed."""
+        latest = DhanConfig.from_env()
+        changed = asdict(self) != asdict(latest)
+        if changed:
+            self.client_id = latest.client_id
+            self.api_key = latest.api_key
+            self.api_secret = latest.api_secret
+            self.access_token = latest.access_token
+            self.base_url = latest.base_url
+            self.ws_url = latest.ws_url
+            self.token_expiry = latest.token_expiry
+        return changed
     
     def update_env_file(self, new_token: str, expiry: datetime):
         """Update .env file with new token and expiry"""
@@ -182,6 +197,17 @@ class DhanAPIClient:
         session.mount("https://", adapter)
         
         return session
+
+    def reload_config_from_env(self) -> bool:
+        """Reload credentials from .env if they changed during the current process."""
+        try:
+            changed = self.config.refresh_from_env()
+            if changed:
+                logger.info("✓ Reloaded Dhan API credentials from .env")
+            return changed
+        except Exception as e:
+            logger.error(f"Failed to reload Dhan config from .env: {e}")
+            return False
     
     def _headers(self) -> Dict[str, str]:
         """Build request headers"""
@@ -196,11 +222,23 @@ class DhanAPIClient:
         try:
             response.raise_for_status()
         except requests.HTTPError as e:
+            error_payload = {}
+            try:
+                error_payload = response.json() or {}
+            except Exception:
+                error_payload = {}
+
+            error_code = str(error_payload.get('errorCode', '')).upper()
+            error_message = str(error_payload.get('errorMessage', ''))
+
             # Handle 401 Unauthorized
-            if response.status_code == 401:
+            if response.status_code == 401 or error_code == 'DH-906' or 'invalid token' in error_message.lower():
+                if retry_on_401 and self.reload_config_from_env():
+                    logger.warning("Detected updated Dhan token in .env; retrying request with refreshed credentials")
+                    raise TokenRefreshedException()
                 logger.error("⚠️ 401 Unauthorized - Access token expired!")
                 logger.error("📋 To fix: Update DHAN_ACCESS_TOKEN in .env file")
-                raise ValueError("Token expired - please update DHAN_ACCESS_TOKEN in .env and restart")
+                raise ValueError("Token expired - please update DHAN_ACCESS_TOKEN in .env")
             
             error_msg = f"HTTP {response.status_code}: {response.text}"
             logger.error(error_msg)
@@ -356,37 +394,44 @@ class DhanAPIClient:
             return pd.DataFrame(cached)
         
         logger.info(f"Fetching daily candles | {security_id} | {days}d")
-        
-        try:
-            response = self._session.post(
-                f"{self.config.base_url}/charts/historical",
-                headers=self._headers(),
-                json=payload,
-                timeout=10
-            )
-            data = self._validate_response(response)
-            
-            # Convert to DataFrame
-            df = pd.DataFrame({
-                'open': data['open'],
-                'high': data['high'],
-                'low': data['low'],
-                'close': data['close'],
-                'volume': data['volume'],
-                'timestamp': pd.to_datetime(data['timestamp'], unit='s')
-            })
-            
-            df.set_index('timestamp', inplace=True)
-            df.sort_index(inplace=True)
-            
-            self._set_cache(cache_key, df.to_dict(orient='list'))
-            logger.info(f"✓ Fetched {len(df)} daily candles")
-            
-            return df
-        
-        except Exception as e:
-            logger.error(f"Failed to fetch daily candles: {e}")
-            raise
+
+        max_retries = 2
+        for attempt in range(max_retries):
+            try:
+                response = self._session.post(
+                    f"{self.config.base_url}/charts/historical",
+                    headers=self._headers(),
+                    json=payload,
+                    timeout=10
+                )
+                data = self._validate_response(response)
+
+                # Convert to DataFrame
+                df = pd.DataFrame({
+                    'open': data['open'],
+                    'high': data['high'],
+                    'low': data['low'],
+                    'close': data['close'],
+                    'volume': data['volume'],
+                    'timestamp': pd.to_datetime(data['timestamp'], unit='s')
+                })
+
+                df.set_index('timestamp', inplace=True)
+                df.sort_index(inplace=True)
+
+                self._set_cache(cache_key, df.to_dict(orient='list'))
+                logger.info(f"✓ Fetched {len(df)} daily candles")
+
+                return df
+
+            except TokenRefreshedException:
+                if attempt < max_retries - 1:
+                    logger.info(f"Retrying daily candles after token refresh (attempt {attempt + 2}/{max_retries})...")
+                    continue
+                raise
+            except Exception as e:
+                logger.error(f"Failed to fetch daily candles: {e}")
+                raise
     
     def get_option_chain(
         self,
@@ -435,6 +480,10 @@ class DhanAPIClient:
                 self._set_cache(cache_key, data)
                 logger.info(f"✓ Fetched option chain: {len(data.get('data', {}).get('oc', {}))} strikes")
                 return data
+            except TokenRefreshedException:
+                last_err = None
+                logger.info(f"Retrying option chain after token refresh (attempt {attempt + 1}/3)...")
+                continue
             except Exception as e:
                 last_err = e
                 sleep_for = attempt  # 1s, 2s, 3s
@@ -470,25 +519,32 @@ class DhanAPIClient:
             return cached
         
         logger.info(f"Fetching expiry list | {underlying_scrip}")
-        
-        try:
-            response = self._session.post(
-                f"{self.config.base_url}/optionchain/expirylist",
-                headers=self._headers(),
-                json=payload,
-                timeout=10
-            )
-            data = self._validate_response(response)
-            
-            expiries = data.get('data', [])
-            self._set_cache(cache_key, expiries)
-            logger.info(f"✓ Fetched {len(expiries)} expiries")
-            
-            return expiries
-        
-        except Exception as e:
-            logger.error(f"Failed to fetch expiry list: {e}")
-            raise
+
+        max_retries = 2
+        for attempt in range(max_retries):
+            try:
+                response = self._session.post(
+                    f"{self.config.base_url}/optionchain/expirylist",
+                    headers=self._headers(),
+                    json=payload,
+                    timeout=10
+                )
+                data = self._validate_response(response)
+
+                expiries = data.get('data', [])
+                self._set_cache(cache_key, expiries)
+                logger.info(f"✓ Fetched {len(expiries)} expiries")
+
+                return expiries
+
+            except TokenRefreshedException:
+                if attempt < max_retries - 1:
+                    logger.info(f"Retrying expiry list after token refresh (attempt {attempt + 2}/{max_retries})...")
+                    continue
+                raise
+            except Exception as e:
+                logger.error(f"Failed to fetch expiry list: {e}")
+                raise
     
     def clear_cache(self, pattern: Optional[str] = None):
         """Clear cache entries (optionally by pattern)"""

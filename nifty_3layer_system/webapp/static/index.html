@@ -1,434 +1,829 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NIFTY/SENSEX Levels Dashboard</title>
-  <link rel="stylesheet" href="/static/styles.css?v=47" />
-  <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
+ <meta charset="UTF-8" />
+ <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+ <title>NIFTY Scalping Engine</title>
+<link rel="stylesheet" href="/static/styles.css?v=79" />
+ <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
-  <div class="app">
-    <header class="header">
-      <div class="brand">
-        <div class="logo">⚡</div>
-        <div>
-          <h1>NIFTY/SENSEX Levels Dashboard</h1>
-          <p>Live candlestick chart with ML-based levels</p>
-        </div>
-      </div>
-      <div class="header-center">
-        <div class="segmented">
-          <button class="seg-btn active" data-symbol="NIFTY">NIFTY</button>
-          <button class="seg-btn" data-symbol="SENSEX">SENSEX</button>
-          <button class="seg-btn" data-symbol="BANKNIFTY">BANKNIFTY</button>
-        </div>
-        <div class="segmented tf-seg">
-          <button class="tf-btn" data-tf="1">1m</button>
-          <button class="tf-btn active" data-tf="5">5m</button>
-          <button class="tf-btn" data-tf="15">15m</button>
-        </div>
-      </div>
-      <div class="header-right">
-        <div class="price-change-box" id="priceChangeBox">
-          <span class="pc-ltp" id="headerLtp">--</span>
-          <span class="pc-change" id="headerChange">--</span>
-          <span class="pc-pct" id="headerChangePct">(--)</span>
-        </div>
-        <span id="lastUpdated" class="header-time">--</span>
-      </div>
-    </header>
+<div class="app-shell">
 
-    <!-- Levels Bar (2-row compact card) -->
-    <section class="levels-bar" id="levelsBar">
-      <div class="lb-row1">
-        <div class="lb-direction">
-          <span id="direction" class="lb-dir-badge">--</span>
-        </div>
-        <div class="lb-meters">
-          <div class="lb-meter">
-            <span class="lb-meter-label">SIGNAL STRENGTH</span>
-            <div class="lb-meter-track"><div class="lb-meter-fill" id="signalStrFill" style="width:0%"></div></div>
-            <span class="lb-meter-val" id="signalStrVal">--</span>
-          </div>
-        </div>
-        <div class="lb-oi-flow">
-          <div class="lb-oi-item" title="Put-Call Ratio: >1 = Bullish (support below), <1 = Bearish (resistance above)">
-            <span class="lb-oi-label">PCR</span>
-            <span class="lb-oi-val" id="optPCR">--</span>
-          </div>
-          <div class="lb-oi-item" title="Call OI = Resistance overhead. High = Bearish pressure (sellers capping upside)">
-            <span class="lb-oi-label">CE OI ▼</span>
-            <span class="lb-oi-val" id="optCeOI">--</span>
-          </div>
-          <div class="lb-oi-item" title="Put OI = Support below. High = Bullish floor (sellers defending downside)">
-            <span class="lb-oi-label">PE OI ▲</span>
-            <span class="lb-oi-val" id="optPeOI">--</span>
-          </div>
-          <div class="lb-oi-item" title="IV Skew (PE IV - CE IV): Positive = Fear/Bearish, Negative = Calm/Bullish">
-            <span class="lb-oi-label">IV Skew</span>
-            <span class="lb-oi-val" id="optIVSkew">--</span>
-          </div>
-          <div class="lb-oi-item" title="Volume+OI flow bias: CALL = Bullish activity, PUT = Bearish activity">
-            <span class="lb-oi-label">Flow</span>
-            <span class="lb-oi-val" id="optFlow">--</span>
-          </div>
-          <div class="lb-oi-item" title="Pattern Boost from TA-Lib candlestick + chart pattern analysis">
-            <span class="lb-oi-label">Pattern</span>
-            <span class="lb-oi-val" id="patBoostInline">--</span>
-          </div>
-        </div>
-        <div class="lb-note"><span id="note">--</span></div>
-        <button id="refreshBtn" class="lb-gen-btn">⚡ Generate</button>
-      </div>
-      <div class="lb-row2">
-        <div class="lb-val lb-val-entry" id="lvEntry">
-          <span class="lb-icon">◎</span>
-          <div><span class="lb-label">Entry</span><span class="lb-num" id="entry">--</span></div>
-        </div>
-        <div class="lb-val lb-val-target" id="lvTarget">
-          <span class="lb-icon">🎯</span>
-          <div><span class="lb-label">Target</span><span class="lb-num" id="target">--</span></div>
-        </div>
-        <div class="lb-val lb-val-sl" id="lvSL">
-          <span class="lb-icon">🛡️</span>
-          <div><span class="lb-label">Stop Loss</span><span class="lb-num" id="stoploss">--</span></div>
-        </div>
-        <div class="lb-val lb-val-rr">
-          <span class="lb-icon">⚖️</span>
-          <div><span class="lb-label">R:R</span><span class="lb-num" id="rr">--</span></div>
-        </div>
-        <div class="lb-val lb-val-zone">
-          <span class="lb-icon">📍</span>
-          <div><span class="lb-label">Zone</span><span class="lb-num" id="zone">--</span></div>
-        </div>
-      </div>
-      <!-- Row 3: Market Intelligence (3 clear trader-friendly fields) -->
-      <div class="lb-row3">
-        <div class="lb-intel lb-intel-trend">
-          <span class="lb-intel-label">TREND</span>
-          <span class="lb-intel-val" id="intelTrend">--</span>
-        </div>
-        <div class="lb-intel lb-intel-vol">
-          <span class="lb-intel-label">VOLATILITY</span>
-          <span class="lb-intel-val" id="intelVol">--</span>
-        </div>
-        <div class="lb-intel lb-intel-zone">
-          <span class="lb-intel-label">VP ZONE</span>
-          <span class="lb-intel-val" id="intelZone">--</span>
-        </div>
-      </div>
-    </section>
+ <!-- LEFT SIDEBAR NAV -->
+ <nav class="app-nav" id="appNav">
+ <div class="nav-brand">
+ <button class="nav-brand-icon mmm-logo-icon" id="navCollapseBtn" title="Toggle sidebar" aria-label="Toggle sidebar">
+ <!-- MM Monogram Logo -->
+ <svg viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg" width="28" height="28">
+ <polygon points="18,2 34,34 26,34 18,14 10,34 2,34" fill="currentColor" opacity="0.15"/>
+ <polygon points="4,8 4,30 8,30 8,17 12,24 16,17 16,30 20,30 20,17 24,24 28,17 28,30 32,30 32,8 27,8 22,19 18,11 14,19 9,8" fill="currentColor"/>
+ </svg>
+ </button>
+ <span class="nav-brand-text">MMM</span>
+ </div>
+ <div class="nav-links">
+ <button class="nav-btn active" data-page="trade" title="Trade">
+ <span class="nav-icon">
+ <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="16" height="16">
+ <rect x="3" y="12" width="4" height="9"/><rect x="10" y="7" width="4" height="14"/><rect x="17" y="3" width="4" height="18"/>
+ </svg>
+ </span>
+ <span class="nav-label">Trade</span>
+ </button>
+ <button class="nav-btn" data-page="performance" title="Performance">
+ <span class="nav-icon">
+ <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="16" height="16">
+ <polyline points="22,7 13.5,15.5 8.5,10.5 2,17"/><polyline points="16,7 22,7 22,13"/>
+ </svg>
+ </span>
+ <span class="nav-label">Performance</span>
+ </button>
 
-    <section class="status">
-      <span id="statusText">🔴 Initializing live mode...</span>
-    </section>
+ <button class="nav-btn" data-page="oi" title="OI Heatmap">
+ <span class="nav-icon">
+ <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="16" height="16">
+ <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>
+ <rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/>
+ </svg>
+ </span>
+ <span class="nav-label">OI Heatmap</span>
+ </button>
+ <button class="nav-btn" data-page="ml" title="ML & Backtest">
+ <span class="nav-icon">
+ <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="16" height="16">
+ <rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/>
+ <line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/>
+ <line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/>
+ <line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/>
+ <line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/>
+ </svg>
+ </span>
+ <span class="nav-label">ML &amp; Backtest</span>
+ </button>
+ <button class="nav-btn" data-page="news" title="News">
+ <span class="nav-icon">
+ <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="16" height="16">
+ <path d="M4 22h16a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v16a2 2 0 0 1-2 2Zm0 0a2 2 0 0 1-2-2v-9c0-1.1.9-2 2-2h2"/>
+ <line x1="10" y1="7" x2="18" y2="7"/><line x1="10" y1="11" x2="18" y2="11"/><line x1="10" y1="15" x2="14" y2="15"/>
+ </svg>
+ </span>
+ <span class="nav-label">News</span>
+ </button>
+ <button class="nav-btn" data-page="patterns" title="Patterns">
+ <span class="nav-icon">
+ <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="16" height="16">
+ <polyline points="22,12 18,12 15,21 9,3 6,12 2,12"/>
+ </svg>
+ </span>
+ <span class="nav-label">Patterns</span>
+ </button>
 
-    <main class="main">
-      <section class="chart-card">
-        <div id="chart" class="chart"></div>
-        <div class="legend">
-          <div><span class="dot long"></span> CALL</div>
-          <div><span class="dot short"></span> PUT</div>
-          <div><span class="dot entry"></span> ENTRY</div>
-          <div><span class="dot target"></span> TARGET</div>
-          <div><span class="dot sl"></span> STOPLOSS</div>
-          <span class="legend-sep">|</span>
-          <label class="ind-toggle"><input type="checkbox" id="togEma" checked /><span class="dot ema-dot"></span> EMA</label>
-          <label class="ind-toggle"><input type="checkbox" id="togCpr" checked /><span class="dot cpr-dot"></span> CPR</label>
-          <label class="ind-toggle"><input type="checkbox" id="togSR" checked /><span class="dot sr-dot"></span> S/R</label>
-          <label class="ind-toggle"><input type="checkbox" id="togPrevDay" checked /><span class="dot prev-dot"></span> Prev Day</label>
-          <label class="ind-toggle"><input type="checkbox" id="togPatterns" checked /><span class="dot pat-dot"></span> Patterns</label>
-        </div>
-      </section>
+ <button class="nav-btn" data-page="history" title="History">
+ <span class="nav-icon">
+ <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="16" height="16">
+ <circle cx="12" cy="12" r="10"/><polyline points="12,6 12,12 16,14"/>
+ </svg>
+ </span>
+ <span class="nav-label">History</span>
+ </button>
+ </div>
+ <div class="nav-footer-wrap">
+ <div class="trading-mode-toggle" id="tradingModeToggle">
+ <span class="tmt-label" id="tmtLabel">PAPER</span>
+ <label class="tmt-switch">
+ <input type="checkbox" id="tmtCheckbox" onchange="toggleTradingMode(this.checked)">
+ <span class="tmt-slider"></span>
+ </label>
+ </div>
+ <span class="tmt-funds" id="tmtFunds"></span>
+ </div>
+ </nav>
 
-      <aside class="sidebar">
-        <div class="sidebar-tabs">
-          <button class="sidebar-tab active" data-tab="options">Options</button>
-          <button class="sidebar-tab" data-tab="patterns">Patterns</button>
-          <button class="sidebar-tab" data-tab="news">News</button>
-          <button class="sidebar-tab" data-tab="history">History</button>
-        </div>
+ <!-- ═══════════════════════════════════════════
+ RIGHT BODY (header + pages)
+ ═══════════════════════════════════════════ -->
+ <div class="app-body">
 
-        <!-- Tab: Options Chain -->
-        <div class="tab-content active" id="tab-options">
-          <section class="options-card">
-            <div class="oc-header">
-              <h2>Option Chain</h2>
-              <span class="oc-spot-badge" id="ocSpotPrice">Spot: --</span>
-              <button id="ocRefreshBtn" class="small-btn">Refresh</button>
-            </div>
-            <div class="oc-controls-row">
-              <div class="oc-expiry-row">
-                <span class="label">Expiry:</span>
-                <select id="ocExpirySelect"><option>Loading...</option></select>
-              </div>
-              <div class="oc-qty-row">
-                <span class="label">Lots:</span>
-                <button class="qty-btn" id="qtyMinus">−</button>
-                <input type="number" id="qtyInput" value="1" min="1" max="100" class="qty-input" />
-                <button class="qty-btn" id="qtyPlus">+</button>
-              </div>
-            </div>
-            <div class="oc-table-wrap">
-              <table class="oc-table" id="ocTable">
-                <thead>
-                  <tr>
-                    <th class="oc-ce-head">OI</th>
-                    <th class="oc-ce-head">LTP</th>
-                    <th class="oc-ce-head">CE</th>
-                    <th class="oc-strike-head">STRIKE</th>
-                    <th class="oc-pe-head">PE</th>
-                    <th class="oc-pe-head">LTP</th>
-                    <th class="oc-pe-head">OI</th>
-                  </tr>
-                </thead>
-                <tbody id="ocTableBody">
-                  <tr><td colspan="7" class="oc-empty">Click Refresh to load</td></tr>
-                </tbody>
-              </table>
-            </div>
-            <div class="positions-panel">
-              <div class="positions-header">
-                <h3>Active Positions</h3>
-                <span class="positions-badge" id="posCount">0</span>
-              </div>
-              <div id="positionsList" class="positions-list">
-                <div class="positions-empty">No active positions</div>
-              </div>
-              <div class="positions-total" id="totalPnlRow" style="display:none;">
-                <span>Total P&amp;L</span>
-                <span class="positions-total-val" id="totalPosPnl">0.00</span>
-              </div>
-            </div>
-          </section>
-        </div>
+ <!-- -- Top Header Bar -- -->
+ <header class="app-header">
+ <div class="ah-left">
+ <div class="header-trade-tabs" id="headerTradeTabs">
+ <button class="te-tab active" id="te-scalpx" onclick="switchTradeTab('scalpx')" aria-pressed="true">
+ <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="13" height="13"><polygon points="13,2 3,14 12,14 11,22 21,10 12,10"/></svg>
+ ScalpX
+ </button>
+ <button class="te-tab" id="te-mmm" onclick="switchTradeTab('mmm')" aria-pressed="false">
+ <svg viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg" width="14" height="14" aria-hidden="true"><polygon points="4,8 4,30 8,30 8,17 12,24 16,17 16,30 20,30 20,17 24,24 28,17 28,30 32,30 32,8 27,8 22,19 18,11 14,19 9,8" fill="currentColor"/></svg>
+ MMM
+ </button>
+ </div>
+ <div class="segmented tf-seg">
+ <button class="tf-btn" data-tf="1">1m</button>
+ <button class="tf-btn active" data-tf="5">5m</button>
+ <button class="tf-btn" data-tf="15">15m</button>
+ </div>
+ <span id="statusText" class="ah-status">🔴 Initializing...</span>
+ </div>
+ <div class="ah-center">
+ <div class="expiry-banner" id="expiryBanner" style="display:none;">
+ <span class="expiry-banner-icon">⚠️</span>
+ <span class="expiry-banner-msg" id="expiryBannerMsg">EXPIRY DAY</span>
+ <span class="expiry-banner-adj" id="expiryBannerAdj"></span>
+ </div>
+ </div>
+ <div class="ah-right">
+ <div class="price-change-box" id="priceChangeBox">
+ <span class="pc-ltp" id="headerLtp">--</span>
+ <span class="pc-change" id="headerChange">--</span>
+ <span class="pc-pct" id="headerChangePct">(--)</span>
+ </div>
+<div id="headerNotifyWrap" class="header-notify-wrap">
+<button id="headerNotifyBtn" class="header-notify-btn" type="button" onclick="toggleHeaderNotifications(event)" aria-label="Order notifications" aria-expanded="false">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" aria-hidden="true"><path d="M15 17h5l-1.4-1.4A2 2 0 0 1 18 14.2V11a6 6 0 1 0-12 0v3.2a2 2 0 0 1-.6 1.4L4 17h5"></path><path d="M10 17a2 2 0 0 0 4 0"></path></svg>
+<span id="headerNotifyBadge" class="header-notify-badge" style="display:none;">0</span>
+</button>
+<div id="headerNotifyPanel" class="header-notify-panel" style="display:none;">
+<div class="header-notify-head">
+<span class="header-notify-head-title">Order Notifications</span>
+<button class="header-notify-clear" type="button" onclick="clearHeaderNotifications(event)">Clear</button>
+</div>
+<div id="headerNotifyList" class="header-notify-list">
+<div class="header-notify-empty">No order notifications yet.</div>
+</div>
+</div>
+</div>
+ <span id="lastUpdated" class="header-time">--</span>
+ </div>
+ </header>
 
-        <!-- Tab: Patterns -->
-        <div class="tab-content" id="tab-patterns">
-          <section class="patterns-card">
-            <div class="pat-header">
-              <h2>Pattern Analysis</h2>
-              <span class="pat-direction-badge" id="patDirection">--</span>
-              <button id="patRefreshBtn" class="small-btn">Refresh</button>
-            </div>
-            <div class="pat-summary-row">
-              <div class="pat-summary-item">
-                <span class="pat-s-label">Score</span>
-                <span class="pat-s-val" id="patScore">--</span>
-              </div>
-              <div class="pat-summary-item">
-                <span class="pat-s-label">Boost</span>
-                <span class="pat-s-val" id="patBoost">--</span>
-              </div>
-              <div class="pat-summary-item">
-                <span class="pat-s-label">Total</span>
-                <span class="pat-s-val" id="patTotal">0</span>
-              </div>
-              <div class="pat-summary-item">
-                <span class="pat-s-label">High Rel.</span>
-                <span class="pat-s-val" id="patHighRel">0</span>
-              </div>
-            </div>
-            <div class="pat-section-label">Candlestick Patterns</div>
-            <div id="patCandlestickList" class="pat-list">
-              <div class="pat-empty">No patterns detected</div>
-            </div>
-            <div class="pat-section-label">Chart Patterns</div>
-            <div id="patChartList" class="pat-list">
-              <div class="pat-empty">No patterns detected</div>
-            </div>
-            <div class="pat-meta" id="patMeta">--</div>
-          </section>
-        </div>
+ <!-- -- Pages Container -- -->
+ <div class="app-pages" id="appPages">
 
-        <!-- Tab: News & Sentiment -->
-        <div class="tab-content" id="tab-news">
-          <section class="news-card">
-            <div class="news-header">
-              <h2>Market News</h2>
-              <div class="news-mood-badge" id="newsMoodBadge" title="Aggregate market mood from recent news">
-                <span class="news-mood-icon" id="newsMoodIcon">⚪</span>
-                <span class="news-mood-label" id="newsMoodLabel">--</span>
-                <span class="news-mood-score" id="newsMoodScore"></span>
-              </div>
-              <button id="newsRefreshBtn" class="small-btn">Refresh</button>
-            </div>
-            <div class="news-mood-bar">
-              <div class="news-mood-meter">
-                <div class="news-mood-fill-bear" id="newsBearFill" style="width:0%"></div>
-                <div class="news-mood-fill-bull" id="newsBullFill" style="width:0%"></div>
-                <div class="news-mood-needle" id="newsMoodNeedle" style="left:50%"></div>
-              </div>
-              <div class="news-mood-labels">
-                <span class="bear-label">Bearish</span>
-                <span class="neutral-label">Neutral</span>
-                <span class="bull-label">Bullish</span>
-              </div>
-            </div>
-            <div class="news-stats-row">
-              <span class="news-stat" id="newsBullPct" title="Bullish news %">🟢 --%</span>
-              <span class="news-stat" id="newsNeutralPct" title="Neutral news %">⚪ --%</span>
-              <span class="news-stat" id="newsBearPct" title="Bearish news %">🔴 --%</span>
-              <span class="news-stat" id="newsHighImpact" title="High impact news count">⚡ 0</span>
-              <span class="news-stat news-meta" id="newsLastRefresh">Updated: --</span>
-            </div>
-            <div class="news-filter-row">
-              <button class="news-filter active" data-filter="all">All</button>
-              <button class="news-filter" data-filter="HIGH">⚡ High</button>
-              <button class="news-filter" data-filter="BULLISH">🟢 Bull</button>
-              <button class="news-filter" data-filter="BEARISH">🔴 Bear</button>
-            </div>
-            <div id="newsList" class="news-list">
-              <div class="news-empty">Loading news...</div>
-            </div>
-          </section>
-        </div>
+ <!-- ═══════════════════════════════════════════
+ PAGE: TRADE
+ ═══════════════════════════════════════════ -->
+ <div class="app-page active" id="page-trade">
 
-        <!-- Tab: History -->
-        <div class="tab-content" id="tab-history">
-          <section class="history-card">
-            <div class="history-header">
-              <h2>Signal History</h2>
-              <span class="history-badge" id="historyCount">0 signals</span>
-            </div>
-            <p class="history-subtitle">Today's generated levels &mdash; click to overlay on chart</p>
-            <div id="historyList" class="history-list">
-              <div class="history-empty">No signals generated today</div>
-            </div>
-          </section>
-        </div>
-      </aside>
-    </main>
+ <div class="trade-symbol-bar">
+ <div class="trade-sym-tabs">
+ <button class="trade-sym-btn active" data-symbol="NIFTY" aria-pressed="true">NIFTY</button>
+ <button class="trade-sym-btn" data-symbol="SENSEX" aria-pressed="false">SENSEX</button>
+ <button class="trade-sym-btn" data-symbol="BANKNIFTY" aria-pressed="false">BANKNIFTY</button>
+ </div>
+ <div id="mmmTradeStatusBar" class="mmm-trade-status-bar" style="display:none;">
+ <div id="mmmTradeStatusCard" class="mmm-trade-status-card tone-pending">
+ <div class="mmm-trade-status-top">
+ <span id="mmmTradeStatusTitle" class="mmm-trade-status-title">Setup Monitor</span>
+ <span id="mmmTradeStatusChip" class="mmm-trade-status-chip">Waiting</span>
+ </div>
+ <div id="mmmTradeStatusHeadline" class="mmm-trade-status-headline">Waiting for MMM trade context.</div>
+ <div id="mmmTradeStatusDetail" class="mmm-trade-status-detail">The panel will show the best current setup stage for the selected symbol.</div>
+ </div>
+ </div>
+ </div>
 
-    <!-- Full Stats Section (scroll down) -->
-    <section class="stats-full" id="statsSection">
-      <div class="stats-header-bar">
-        <h2>📊 Trading Performance</h2>
-        <button id="refreshStats" class="small-btn">Refresh</button>
-      </div>
-      <div class="stats-cards-row">
-        <div class="stats-card-block">
-          <div class="stats-block-title">Today</div>
-          <div class="stats-block-grid">
-            <div class="sb-item"><span class="sb-val" id="todayTrades">0</span><span class="sb-lbl">Trades</span></div>
-            <div class="sb-item win"><span class="sb-val" id="todayWins">0</span><span class="sb-lbl">Wins</span></div>
-            <div class="sb-item danger"><span class="sb-val" id="todayLosses">0</span><span class="sb-lbl">Losses</span></div>
-            <div class="sb-item"><span class="sb-val" id="todayWinRate">--%</span><span class="sb-lbl">Win Rate</span></div>
-            <div class="sb-item"><span class="sb-val" id="todayPnl">₹0</span><span class="sb-lbl">Realized</span></div>
-            <div class="sb-item"><span class="sb-val" id="todayOpen">₹0</span><span class="sb-lbl">Unrealized</span></div>
-            <div class="sb-item"><span class="sb-val" id="todayBest">₹0</span><span class="sb-lbl">Best</span></div>
-            <div class="sb-item"><span class="sb-val" id="todayWorst">₹0</span><span class="sb-lbl">Worst</span></div>
-          </div>
-        </div>
-        <div class="stats-card-block">
-          <div class="stats-block-title">Overall</div>
-          <div class="stats-block-grid">
-            <div class="sb-item"><span class="sb-val" id="overallTrades">0</span><span class="sb-lbl">Trades</span></div>
-            <div class="sb-item win"><span class="sb-val" id="overallWins">0</span><span class="sb-lbl">Wins</span></div>
-            <div class="sb-item danger"><span class="sb-val" id="overallLosses">0</span><span class="sb-lbl">Losses</span></div>
-            <div class="sb-item"><span class="sb-val" id="overallWinRate">--%</span><span class="sb-lbl">Win Rate</span></div>
-            <div class="sb-item"><span class="sb-val" id="overallPnl">₹0</span><span class="sb-lbl">Total P&amp;L</span></div>
-            <div class="sb-item"><span class="sb-val" id="overallBest">₹0</span><span class="sb-lbl">Best</span></div>
-            <div class="sb-item"><span class="sb-val" id="overallWorst">₹0</span><span class="sb-lbl">Worst</span></div>
-            <div class="sb-item"><span class="sb-val" id="overallAvgDur">--</span><span class="sb-lbl">Avg Duration</span></div>
-          </div>
-        </div>
-        <div class="stats-card-block">
-          <div class="stats-block-title">Performance</div>
-          <div class="stats-block-grid">
-            <div class="sb-item"><span class="sb-val" id="perfAvgWin">₹0</span><span class="sb-lbl">Avg Win</span></div>
-            <div class="sb-item"><span class="sb-val" id="perfAvgLoss">₹0</span><span class="sb-lbl">Avg Loss</span></div>
-            <div class="sb-item"><span class="sb-val" id="perfFactor">--</span><span class="sb-lbl">Profit Factor</span></div>
-            <div class="sb-item"><span class="sb-val" id="perfExpectancy">₹0</span><span class="sb-lbl">Expectancy</span></div>
-            <div class="sb-item"><span class="sb-val" id="perfCeTrades">0</span><span class="sb-lbl">CE Trades</span></div>
-            <div class="sb-item"><span class="sb-val" id="perfPeTrades">0</span><span class="sb-lbl">PE Trades</span></div>
-            <div class="sb-item"><span class="sb-val" id="perfMaxDD">₹0</span><span class="sb-lbl">Max DD</span></div>
-            <div class="sb-item"><span class="sb-val" id="perfStreak">0</span><span class="sb-lbl">Win Streak</span></div>
-          </div>
-        </div>
-      </div>
-      <div class="stats-trades-section">
-        <div class="stats-block-title">Recent Trades</div>
-        <div class="stats-trades-wrap">
-          <table class="stats-trades-table">
-            <thead>
-              <tr><th>#</th><th>Symbol</th><th>Type</th><th>Strike</th><th>Entry</th><th>Exit</th><th>Lots</th><th>P&amp;L</th><th>Duration</th><th>Time</th></tr>
-            </thead>
-            <tbody id="recentTradesBody">
-              <tr><td colspan="10" class="oc-empty">No trades yet</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-      <div class="equity-curve-section">
-        <div class="equity-curve-header">
-          <h3>📈 Equity Curve</h3>
-          <div class="daily-limit-ctrl">
-            <span class="daily-limit-label">Daily Loss Limit: ₹</span>
-            <input type="number" id="dailyLimitInput" value="5000" min="100" step="500" class="daily-limit-input" />
-            <button id="setDailyLimitBtn" class="small-btn">Set</button>
-          </div>
-        </div>
-        <div id="equityCurveChart" class="equity-chart-container"></div>
-      </div>
-    </section>
+ <!-- ScalpX Tab (existing content — untouched) -->
+ <div class="trade-tab-pane active" id="scalpx-tab">
 
-    <!-- ══ BACKTESTING SECTION ══ -->
-    <section class="panel backtest-section" id="backtestSection">
-      <div class="panel-header">
-        <h3>🔬 Backtesting Engine</h3>
-        <div class="bt-controls">
-          <label>Days: <input type="number" id="btDays" value="30" min="5" max="90" class="bt-input" /></label>
-          <label>SL pts: <input type="number" id="btSL" value="20" min="1" max="100" step="1" class="bt-input" /></label>
-          <label>Target pts: <input type="number" id="btTarget" value="40" min="1" max="200" step="1" class="bt-input" /></label>
-          <label>Trail %: <input type="number" id="btTrail" value="50" min="0" max="100" step="5" class="bt-input" /></label>
-          <label>Lots: <input type="number" id="btLots" value="75" min="1" max="500" class="bt-input" /></label>
-          <button id="runBacktestBtn" class="action-btn" onclick="runBacktest()">▶ Run Backtest</button>
-        </div>
-      </div>
-      <div id="btStatus" class="bt-status" style="display:none;"></div>
-      <div class="bt-results" id="btResults" style="display:none;">
-        <div class="bt-metrics-grid" id="btMetrics"></div>
-        <div id="btEquityChart" class="bt-equity-chart"></div>
-        <div class="bt-trades-wrap">
-          <table class="stats-trades-table">
-            <thead>
-              <tr><th>#</th><th>Dir</th><th>Entry</th><th>Exit</th><th>P&L pts</th><th>P&L ₹</th><th>Bars</th><th>Exit Reason</th><th>Quality</th></tr>
-            </thead>
-            <tbody id="btTradesBody"></tbody>
-          </table>
-        </div>
-      </div>
-    </section>
+ <!-- Levels Bar — compact 2-row control strip -->
+ <section class="levels-bar" id="levelsBar">
 
-    <!-- ══ OI HEATMAP SECTION ══ -->
-    <section class="panel oi-section" id="oiSection">
-      <div class="panel-header">
-        <h3>🔥 OI Heatmap</h3>
-        <button class="action-btn small-btn" onclick="loadOiHeatmap()">Refresh</button>
-      </div>
-      <div class="oi-summary" id="oiSummary"></div>
-      <div class="oi-heatmap-container" id="oiHeatmapContainer"></div>
-    </section>
+ <!-- Row A: Core trading levels -->
+ <div class="lb-row-a">
+ <span id="direction" class="lb-dir-badge">--</span>
+ <div class="lb-sep"></div>
+ <div class="lb-cval lb-cval-entry" id="lvEntry">
+ <span class="lb-clabel">Entry</span>
+ <span class="lb-cnum" id="entry">--</span>
+ </div>
+ <div class="lb-cval lb-cval-target" id="lvTarget">
+ <span class="lb-clabel">Target</span>
+ <span class="lb-cnum" id="target">--</span>
+ </div>
+ <div class="lb-cval lb-cval-sl" id="lvSL">
+ <span class="lb-clabel">SL</span>
+ <span class="lb-cnum" id="stoploss">--</span>
+ </div>
+ <div class="lb-cval lb-cval-rr">
+ <span class="lb-clabel">R:R</span>
+ <span class="lb-cnum" id="rr">--</span>
+ </div>
+ <div class="lb-cval lb-cval-zone">
+ <span class="lb-clabel">Zone</span>
+ <span class="lb-cnum" id="zone">--</span>
+ </div>
+ <div class="lb-sep"></div>
+ <span class="lb-note" id="note">--</span>
+ <button id="refreshBtn" class="lb-gen-btn">Generate</button>
+ </div>
 
-    <!-- ══ MODEL MANAGEMENT SECTION ══ -->
-    <section class="panel model-section" id="modelSection">
-      <div class="panel-header">
-        <h3>🤖 ML Model</h3>
-        <div class="model-controls">
-          <button class="action-btn" id="retrainBtn" onclick="triggerRetrain()">🔄 Retrain Now</button>
-          <label>Schedule:
-            <input type="text" id="retrainScheduleInput" value="09:00" class="bt-input" style="width:60px" />
-          </label>
-          <button class="small-btn" onclick="setRetrainSchedule()">Set</button>
-        </div>
-      </div>
-      <div class="model-info" id="modelInfo"></div>
-    </section>
+ <!-- Row B: Stats strip -->
+ <div class="lb-row-b">
+ <div class="lb-stat">
+ <span class="lb-stat-lbl">Signal</span>
+ <div class="lb-stat-track"><div class="lb-meter-fill" id="signalStrFill" style="width:0%"></div></div>
+ <span class="lb-stat-val" id="signalStrVal">--</span>
+ </div>
+ <div class="lb-stat-vsep"></div>
+ <div class="lb-stat" title="Put-Call Ratio: >1 = Bullish, <1 = Bearish">
+ <span class="lb-stat-lbl">PCR</span>
+ <span class="lb-stat-val" id="optPCR">--</span>
+ </div>
+ <div class="lb-stat" title="Call OI = Resistance overhead">
+ <span class="lb-stat-lbl">CE OI ▼</span>
+ <span class="lb-stat-val" id="optCeOI">--</span>
+ </div>
+ <div class="lb-stat" title="Put OI = Support below">
+ <span class="lb-stat-lbl">PE OI ▲</span>
+ <span class="lb-stat-val" id="optPeOI">--</span>
+ </div>
+ <div class="lb-stat" title="IV Skew (PE IV - CE IV)">
+ <span class="lb-stat-lbl">IV Skew</span>
+ <span class="lb-stat-val" id="optIVSkew">--</span>
+ </div>
+ <div class="lb-stat" title="Volume+OI flow bias">
+ <span class="lb-stat-lbl">Flow</span>
+ <span class="lb-stat-val" id="optFlow">--</span>
+ </div>
+ <div class="lb-stat" title="Pattern boost from TA-Lib">
+ <span class="lb-stat-lbl">Pattern</span>
+ <span class="lb-stat-val" id="patBoostInline">--</span>
+ </div>
+ <div class="lb-stat-vsep"></div>
+ <div class="lb-stat lb-intel-trend">
+ <span class="lb-stat-lbl">Trend</span>
+ <span class="lb-stat-val" id="intelTrend">--</span>
+ </div>
+ <div class="lb-stat lb-intel-vol">
+ <span class="lb-stat-lbl">Vol</span>
+ <span class="lb-stat-val" id="intelVol">--</span>
+ </div>
+ <div class="lb-stat lb-intel-zone">
+ <span class="lb-stat-lbl">VP Zone</span>
+ <span class="lb-stat-val" id="intelZone">--</span>
+ </div>
+ </div>
 
-  </div>
+ </section>
 
-  <script src="/static/app.js?v=47"></script>
+ <!-- Chart + Trade Panel -->
+ <div class="trade-layout">
+
+ <!-- Chart Pane -->
+ <div class="chart-pane">
+ <div id="chart" class="chart"></div>
+ <div class="legend">
+ <div><span class="dot long"></span> CALL</div>
+ <div><span class="dot short"></span> PUT</div>
+ <div><span class="dot entry"></span> ENTRY</div>
+ <div><span class="dot target"></span> TARGET</div>
+ <div><span class="dot sl"></span> STOPLOSS</div>
+ <span class="legend-sep">|</span>
+ <label class="ind-toggle"><input type="checkbox" id="togEma" checked /><span class="dot ema-dot"></span> EMA</label>
+ <label class="ind-toggle"><input type="checkbox" id="togCpr" checked /><span class="dot cpr-dot"></span> CPR</label>
+ <label class="ind-toggle"><input type="checkbox" id="togSR" checked /><span class="dot sr-dot"></span> S/R</label>
+ <label class="ind-toggle"><input type="checkbox" id="togPrevDay" checked /><span class="dot prev-dot"></span> Prev Day</label>
+ <label class="ind-toggle"><input type="checkbox" id="togVwap" checked /><span class="dot vwap-dot"></span> VWAP</label>
+ <label class="ind-toggle"><input type="checkbox" id="togSession" checked /><span class="dot sess-dot"></span> Session</label>
+ <label class="ind-toggle"><input type="checkbox" id="togPatterns" checked /><span class="dot pat-dot"></span> Patterns</label>
+ <label class="ind-toggle"><input type="checkbox" id="togPosition" checked /><span class="dot pos-dot"></span> Position</label>
+ <span class="legend-sep">|</span>
+ <button class="ind-master-toggle" id="indMasterToggle" title="Show or hide all indicators">Hide Indicators</button>
+ </div>
+ </div>
+
+ <!-- Trade Panel (right sidebar) — Option Chain only -->
+ <aside class="trade-panel">
+ <section class="options-card">
+ <div class="oc-header">
+ <h2>Option Chain</h2>
+ <span class="oc-spot-badge" id="ocSpotPrice">Spot: --</span>
+ <button id="ocRefreshBtn" class="small-btn">Refresh</button>
+ </div>
+ <div class="oc-controls-row">
+ <div class="oc-expiry-row">
+ <span class="label">Expiry:</span>
+ <select id="ocExpirySelect"><option>Loading...</option></select>
+ </div>
+ <div class="oc-qty-row">
+ <span class="label">Lots:</span>
+ <button class="qty-btn" id="qtyMinus">-</button>
+ <input type="number" id="qtyInput" value="1" min="1" max="100" class="qty-input" />
+ <button class="qty-btn" id="qtyPlus">+</button>
+ </div>
+ </div>
+ <div class="oc-table-wrap">
+ <table class="oc-table" id="ocTable">
+ <thead>
+ <tr>
+ <th class="oc-ce-head">OI</th>
+ <th class="oc-ce-head">LTP</th>
+ <th class="oc-ce-head">CE</th>
+ <th class="oc-strike-head">STRIKE</th>
+ <th class="oc-pe-head">PE</th>
+ <th class="oc-pe-head">LTP</th>
+ <th class="oc-pe-head">OI</th>
+ </tr>
+ </thead>
+ <tbody id="ocTableBody">
+ <tr><td colspan="7" class="oc-empty">Click Refresh to load</td></tr>
+ </tbody>
+ </table>
+ </div>
+ <div class="positions-panel">
+ <div class="positions-header">
+ <h3>Active Positions</h3>
+ <span class="positions-badge" id="posCount">0</span>
+ </div>
+ <div id="positionsList" class="positions-list">
+ <div class="positions-empty">No active positions</div>
+ </div>
+ <div class="positions-total" id="totalPnlRow" style="display:none;">
+ <span>Total P&amp;L</span>
+ <span class="positions-total-val" id="totalPosPnl">0.00</span>
+ </div>
+ </div>
+ <!-- -- Live Order Book -- -->
+ <div class="order-book-panel" id="orderBookPanel" style="display:none;">
+ <div class="ob-header">
+ <h3> Order Book</h3>
+ <button class="small-btn" onclick="fetchLiveOrderBook()">Sync</button>
+ </div>
+ <div class="ob-table-wrap">
+ <table class="ob-table">
+ <thead>
+ <tr><th>Time</th><th>Side</th><th>Price</th><th>Status</th><th>ID</th></tr>
+ </thead>
+ <tbody id="liveOrderBookBody">
+ <tr><td colspan="5" style="text-align:center;opacity:.5">No orders yet</td></tr>
+ </tbody>
+ </table>
+ </div>
+ </div>
+ </section>
+ </aside>
+ </div><!-- /trade-layout -->
+ </div><!-- /scalpx-tab -->
+
+ <!-- MMM Tab — Gann Workspace -->
+ <div class="trade-tab-pane" id="mmm-tab">
+
+ <!-- Control Bar -->
+ <div class="mmm-control-bar">
+ <div class="mmm-spot-ctrl">
+ <span class="mmm-ctrl-lbl">Gann Seed</span>
+ <select id="mmmSpotSource" onchange="mmmOnSpotSourceChange()">
+ <option value="idx5min" selected>Index 1st 5m Close</option>
+ <option value="ce5min">CE Premium 1st 5m Close</option>
+ <option value="pe5min">PE Premium 1st 5m Close</option>
+ <option value="manual">Manual Seed</option>
+ </select>
+ <input id="mmmManualSeedInput" class="mmm-manual-input" type="number" min="0" step="0.05" placeholder="Enter seed" style="display:none" onkeydown="mmmManualSeedKeydown(event)" />
+ <button id="mmmManualSeedApply" class="small-btn" type="button" style="display:none" onclick="mmmApplyManualSeed()">Apply</button>
+ <span class="mmm-spot-badge" id="mmmSpotDisplay">--</span>
+ </div>
+ <div class="mmm-interval-ctrl">
+ <span class="mmm-ctrl-lbl">TF</span>
+ <button class="mmm-int-btn active" data-int="5" onclick="mmmSetInterval(5)">5m</button>
+ <button class="mmm-int-btn" data-int="15" onclick="mmmSetInterval(15)">15m</button>
+ </div>
+ <div class="mmm-lot-ctrl">
+ <span class="mmm-ctrl-lbl">Lots</span>
+ <div class="mmm-lot-stepper">
+ <button type="button" class="qty-btn mmm-qty-btn" onclick="mmmAdjustLots(-1)">-</button>
+ <input type="number" id="mmmQtyInput" class="qty-input mmm-qty-input" value="1" min="1" max="100" inputmode="numeric" />
+ <button type="button" class="qty-btn mmm-qty-btn" onclick="mmmAdjustLots(1)">+</button>
+ </div>
+ </div>
+ <button type="button" class="small-btn" onclick="mmmResetIndexLines()">Reset Index Lines</button>
+ <button id="mmmLabelToggle" type="button" class="small-btn mmm-label-toggle" onclick="mmmToggleLineLabels()">Labels Off</button>
+ <button class="small-btn" onclick="mmmRefresh()">&#8635;</button>
+ </div>
+
+ <!-- Main Row: Index Chart (left) + Gann Levels (right) -->
+ <div class="mmm-main-row">
+
+ <!-- Index Chart -->
+ <div class="mmm-chart-col">
+ <div id="mmmIndexChart" class="mmm-index-chart"></div>
+ </div>
+
+ <!-- Gann Levels Panel -->
+ <div class="mmm-gann-col">
+ <div class="mmm-gann-hdr">
+ <span>Sq9 Levels</span>
+ <span class="mmm-seed-badge" id="mmmSeedBadge">Seed: --</span>
+ </div>
+ <div class="mmm-be-strip">
+ <div class="mmm-be-item"><span class="mmm-be-lbl">ATM</span><span class="mmm-be-val" id="mmmBeAtm">--</span></div>
+ <div class="mmm-be-item"><span class="mmm-be-lbl">X</span><span class="mmm-be-val" id="mmmBeStraddle">--</span></div>
+ <div class="mmm-be-item"><span class="mmm-be-lbl">Upper BE</span><span class="mmm-be-val gann-be-up" id="mmmBeUp">--</span></div>
+ <div class="mmm-be-item"><span class="mmm-be-lbl">Lower BE</span><span class="mmm-be-val gann-be-dn" id="mmmBeDn">--</span></div>
+ </div>
+ <!-- Gann Square of 9 Visual Grid -->
+ <div class="mmm-sq9-grid-wrap">
+ <div id="mmmSq9GridEl" class="mmm-sq9-grid">
+ <div class="sq9-cell sq9-empty"></div>
+ </div>
+ </div>
+ <!-- R1–R5 / S1–S5 Summary -->
+ <div id="mmmRsSummary" class="mmm-rs-summary">
+ <div class="mmm-rs-row"><span class="mmm-rs-lbl res">R</span><span id="mmmRsR" class="mmm-rs-vals">--</span></div>
+ <div class="mmm-rs-row"><span class="mmm-rs-lbl sup">S</span><span id="mmmRsS" class="mmm-rs-vals">--</span></div>
+ </div>
+ </div>
+
+ </div><!-- /mmm-main-row -->
+
+ <!-- Option Premium Charts Row -->
+ <div class="mmm-option-row">
+
+ <div class="mmm-opt-card">
+ <div class="mmm-opt-hdr">
+ <span class="mmm-opt-title-ce">&#9632; CE Premium</span>
+ <select id="mmmCeStrikeSelect" class="mmm-strike-sel" onchange="mmmSelectStrike('ce', this.value)"><option value="atm">ATM</option></select>
+ <div class="mmm-opt-tools">
+ <div class="mmm-opt-actions">
+ <button type="button" class="gann-buy-btn mmm-opt-trade-btn" onclick="mmmTradeOption('CE', 'buy')">BUY</button>
+ <button type="button" class="gann-sell-btn mmm-opt-trade-btn" onclick="mmmTradeOption('CE', 'sell')">SELL</button>
+ </div>
+ <button type="button" class="small-btn" onclick="mmmResetCeLines()">Reset Lines</button>
+ <span class="mmm-opt-ltp-ce" id="mmmCeLtp">--</span>
+ </div>
+ </div>
+ <div id="mmmCeChart" class="mmm-opt-chart"></div>
+ </div>
+
+ <div class="mmm-opt-card">
+ <div class="mmm-opt-hdr">
+ <span class="mmm-opt-title-pe">&#9632; PE Premium</span>
+ <select id="mmmPeStrikeSelect" class="mmm-strike-sel" onchange="mmmSelectStrike('pe', this.value)"><option value="atm">ATM</option></select>
+ <div class="mmm-opt-tools">
+ <div class="mmm-opt-actions">
+ <button type="button" class="gann-buy-btn mmm-opt-trade-btn" onclick="mmmTradeOption('PE', 'buy')">BUY</button>
+ <button type="button" class="gann-sell-btn mmm-opt-trade-btn" onclick="mmmTradeOption('PE', 'sell')">SELL</button>
+ </div>
+ <button type="button" class="small-btn" onclick="mmmResetPeLines()">Reset Lines</button>
+ <span class="mmm-opt-ltp-pe" id="mmmPeLtp">--</span>
+ </div>
+ </div>
+ <div id="mmmPeChart" class="mmm-opt-chart"></div>
+ </div>
+
+ </div><!-- /mmm-option-row -->
+
+ <!-- Position Book -->
+ <div class="mmm-book-section">
+ <div class="mmm-book-hdr">
+ <div>
+ <div class="mmm-book-kicker">Position Book</div>
+ <div class="mmm-book-sub">Open premium legs, live MTM, and quick risk controls for the active index.</div>
+ </div>
+ <div class="mmm-book-side">
+ <span id="mmmPosMode" class="mmm-pos-mode paper">PAPER</span>
+ <span id="mmmPosCount" class="positions-badge">0</span>
+ </div>
+ </div>
+ <div class="mmm-book-summary">
+ <div class="mmm-book-stat">
+ <span class="mmm-book-stat-label">Open Legs</span>
+ <strong id="mmmOpenLegs" class="mmm-book-stat-value">0</strong>
+ </div>
+ <div class="mmm-book-stat">
+ <span class="mmm-book-stat-label">Net Qty</span>
+ <strong id="mmmNetQty" class="mmm-book-stat-value">0</strong>
+ </div>
+ <div class="mmm-book-stat">
+ <span class="mmm-book-stat-label">Premium Deployed</span>
+ <strong id="mmmPremiumAtRisk" class="mmm-book-stat-value">₹0.00</strong>
+ </div>
+ <div class="mmm-book-stat">
+ <span class="mmm-book-stat-label">Live MTM</span>
+ <strong id="mmmLiveMtm" class="mmm-book-stat-value profit">+₹0.00</strong>
+ </div>
+ </div>
+ <div id="mmmPositionsList" class="mmm-positions-list">
+ <div class="mmm-positions-empty">No open positions for current index</div>
+ </div>
+ </div>
+
+ </div><!-- /mmm-tab -->
+
+ </div><!-- /page-trade -->
+
+ <!-- PAGE: NEWS -->
+ <div class="app-page" id="page-news">
+ <div class="page-scroll">
+ <section class="news-card news-card-page">
+ <div class="news-header">
+ <h2>Market News</h2>
+ <div class="news-mood-badge" id="newsMoodBadge" title="Aggregate market mood from recent news">
+ <span class="news-mood-icon" id="newsMoodIcon">&#9898;</span>
+ <span class="news-mood-label" id="newsMoodLabel">--</span>
+ <span class="news-mood-score" id="newsMoodScore"></span>
+ </div>
+ <button id="newsRefreshBtn" class="small-btn">Refresh</button>
+ </div>
+ <div class="news-mood-bar">
+ <div class="news-mood-meter">
+ <div class="news-mood-fill-bear" id="newsBearFill" style="width:0%"></div>
+ <div class="news-mood-fill-bull" id="newsBullFill" style="width:0%"></div>
+ <div class="news-mood-needle" id="newsMoodNeedle" style="left:50%"></div>
+ </div>
+ <div class="news-mood-labels">
+ <span class="bear-label">Bearish</span>
+ <span class="neutral-label">Neutral</span>
+ <span class="bull-label">Bullish</span>
+ </div>
+ </div>
+ <div class="news-stats-row">
+ <span class="news-stat" id="newsBullPct" title="Bullish news %">&#9900; --%</span>
+ <span class="news-stat" id="newsNeutralPct" title="Neutral news %">&#9898; --%</span>
+ <span class="news-stat" id="newsBearPct" title="Bearish news %">&#9900; --%</span>
+ <span class="news-stat" id="newsHighImpact" title="High impact news count"> 0</span>
+ <span class="news-stat news-meta" id="newsLastRefresh">Updated: --</span>
+ </div>
+ <div class="news-filter-row">
+ <button class="news-filter active" data-filter="all">All</button>
+ <button class="news-filter" data-filter="HIGH"> High</button>
+ <button class="news-filter" data-filter="BULLISH"> Bull</button>
+ <button class="news-filter" data-filter="BEARISH"> Bear</button>
+ </div>
+ <div id="newsList" class="news-list">
+ <div class="news-empty">Loading news...</div>
+ </div>
+ </section>
+ </div>
+ </div><!-- /page-news -->
+
+ <!-- PAGE: PATTERNS -->
+ <div class="app-page" id="page-patterns">
+ <div class="page-scroll">
+ <section class="patterns-card patterns-card-page">
+ <div class="pat-header">
+ <h2>Pattern Analysis</h2>
+ <span class="pat-direction-badge" id="patDirection">--</span>
+ <button id="patRefreshBtn" class="small-btn">Refresh</button>
+ </div>
+ <div class="pat-summary-row">
+ <div class="pat-summary-item"><span class="pat-s-label">Score</span><span class="pat-s-val" id="patScore">--</span></div>
+ <div class="pat-summary-item"><span class="pat-s-label">Boost</span><span class="pat-s-val" id="patBoost">--</span></div>
+ <div class="pat-summary-item"><span class="pat-s-label">Total</span><span class="pat-s-val" id="patTotal">0</span></div>
+ <div class="pat-summary-item"><span class="pat-s-label">High Rel.</span><span class="pat-s-val" id="patHighRel">0</span></div>
+ </div>
+ <div class="pat-section-label">Candlestick Patterns</div>
+ <div id="patCandlestickList" class="pat-list"><div class="pat-empty">No patterns detected</div></div>
+ <div class="pat-section-label">Chart Patterns</div>
+ <div id="patChartList" class="pat-list"><div class="pat-empty">No patterns detected</div></div>
+ <div class="pat-meta" id="patMeta">--</div>
+ </section>
+ </div>
+ </div><!-- /page-patterns -->
+
+ <!-- PAGE: HISTORY -->
+ <div class="app-page" id="page-history">
+ <div class="page-scroll">
+ <section class="history-card">
+ <div class="history-header">
+ <h2>Signal History</h2>
+ <span class="history-badge" id="historyCount">0 signals</span>
+ </div>
+ <p class="history-subtitle">Today's generated levels &mdash; click to overlay on chart</p>
+ <div id="historyList" class="history-list">
+ <div class="history-empty">No signals generated today</div>
+ </div>
+ </section>
+ </div>
+ </div><!-- /page-history -->
+
+ <!-- ═══════════════════════════════════════════
+ PAGE: PERFORMANCE
+ ═══════════════════════════════════════════ -->
+ <div class="app-page" id="page-performance">
+ <div class="page-scroll">
+ <div class="page-section-header">
+ <div style="display:flex;align-items:center;gap:10px;">
+ <h2> Trading Performance</h2>
+ <span class="history-chip" id="performanceModeBadge">PAPER MODE</span>
+ </div>
+ <button id="refreshStats" class="small-btn">Refresh</button>
+ </div>
+ <div class="stats-cards-row">
+ <div class="stats-card-block">
+ <div class="stats-block-title">Today</div>
+ <div class="stats-block-grid">
+ <div class="sb-item"><span class="sb-val" id="todayTrades">0</span><span class="sb-lbl">Trades</span></div>
+ <div class="sb-item win"><span class="sb-val" id="todayWins">0</span><span class="sb-lbl">Wins</span></div>
+ <div class="sb-item danger"><span class="sb-val" id="todayLosses">0</span><span class="sb-lbl">Losses</span></div>
+ <div class="sb-item"><span class="sb-val" id="todayWinRate">--%</span><span class="sb-lbl">Win Rate</span></div>
+ <div class="sb-item"><span class="sb-val" id="todayPnl">₹0</span><span class="sb-lbl">Realized</span></div>
+ <div class="sb-item"><span class="sb-val" id="todayOpen">₹0</span><span class="sb-lbl">Unrealized</span></div>
+ <div class="sb-item"><span class="sb-val" id="todayBest">₹0</span><span class="sb-lbl">Best</span></div>
+ <div class="sb-item"><span class="sb-val" id="todayWorst">₹0</span><span class="sb-lbl">Worst</span></div>
+ </div>
+ </div>
+ <div class="stats-card-block">
+ <div class="stats-block-title">Overall</div>
+ <div class="stats-block-grid">
+ <div class="sb-item"><span class="sb-val" id="overallTrades">0</span><span class="sb-lbl">Trades</span></div>
+ <div class="sb-item win"><span class="sb-val" id="overallWins">0</span><span class="sb-lbl">Wins</span></div>
+ <div class="sb-item danger"><span class="sb-val" id="overallLosses">0</span><span class="sb-lbl">Losses</span></div>
+ <div class="sb-item"><span class="sb-val" id="overallWinRate">--%</span><span class="sb-lbl">Win Rate</span></div>
+ <div class="sb-item"><span class="sb-val" id="overallPnl">₹0</span><span class="sb-lbl">Total P&amp;L</span></div>
+ <div class="sb-item"><span class="sb-val" id="overallBest">₹0</span><span class="sb-lbl">Best</span></div>
+ <div class="sb-item"><span class="sb-val" id="overallWorst">₹0</span><span class="sb-lbl">Worst</span></div>
+ <div class="sb-item"><span class="sb-val" id="overallAvgDur">--</span><span class="sb-lbl">Avg Duration</span></div>
+ </div>
+ </div>
+ <div class="stats-card-block">
+ <div class="stats-block-title">Performance</div>
+ <div class="stats-block-grid">
+ <div class="sb-item"><span class="sb-val" id="perfAvgWin">₹0</span><span class="sb-lbl">Avg Win</span></div>
+ <div class="sb-item"><span class="sb-val" id="perfAvgLoss">₹0</span><span class="sb-lbl">Avg Loss</span></div>
+ <div class="sb-item"><span class="sb-val" id="perfFactor">--</span><span class="sb-lbl">Profit Factor</span></div>
+ <div class="sb-item"><span class="sb-val" id="perfExpectancy">₹0</span><span class="sb-lbl">Expectancy</span></div>
+ <div class="sb-item"><span class="sb-val" id="perfCeTrades">0</span><span class="sb-lbl">CE Trades</span></div>
+ <div class="sb-item"><span class="sb-val" id="perfPeTrades">0</span><span class="sb-lbl">PE Trades</span></div>
+ <div class="sb-item"><span class="sb-val" id="perfMaxDD">₹0</span><span class="sb-lbl">Max DD</span></div>
+ <div class="sb-item"><span class="sb-val" id="perfStreak">0</span><span class="sb-lbl">Win Streak</span></div>
+ </div>
+ </div>
+ </div>
+ <div class="stats-trades-section">
+ <div class="stats-block-title" id="recentTradesTitle">Recent Paper Trades</div>
+ <div class="stats-trades-wrap">
+ <table class="stats-trades-table">
+ <thead>
+ <tr><th>#</th><th>Symbol</th><th>Type</th><th>Strike</th><th>Entry</th><th>Exit</th><th>Lots</th><th>P&amp;L</th><th>Duration</th><th>Time</th></tr>
+ </thead>
+ <tbody id="recentTradesBody">
+ <tr><td colspan="10" class="oc-empty">No trades yet</td></tr>
+ </tbody>
+ </table>
+ </div>
+ </div>
+ <div class="stats-trades-section">
+ <div class="stats-block-title" id="liveJournalTitle">Live Order Journal</div>
+ <div class="stats-trades-wrap">
+ <table class="stats-trades-table">
+ <thead>
+ <tr><th>#</th><th>Symbol</th><th>Side</th><th>Type</th><th>Strike</th><th>Qty</th><th>Status</th><th>Avg</th><th>Order</th><th>Time</th></tr>
+ </thead>
+ <tbody id="liveTradeJournalBody">
+ <tr><td colspan="10" class="oc-empty">No live order journal yet</td></tr>
+ </tbody>
+ </table>
+ </div>
+ </div>
+ <div class="equity-curve-section">
+ <div class="equity-curve-header">
+ <h3> Equity Curve</h3>
+ <div class="daily-limit-ctrl">
+ <span class="daily-limit-label">Daily Loss Limit: ₹</span>
+ <input type="number" id="dailyLimitInput" value="5000" min="100" step="500" class="daily-limit-input" />
+ <button id="setDailyLimitBtn" class="small-btn">Set</button>
+ </div>
+ </div>
+ <div class="risk-settings-row">
+ <div class="risk-ctrl">
+ <span class="risk-ctrl-label">Trail %:</span>
+ <input type="number" id="trailPctInput" value="50" min="0" max="100" step="5" class="risk-ctrl-input" />
+ <button class="small-btn" onclick="setTrailPct()">Set</button>
+ </div>
+ <div class="risk-ctrl">
+ <span class="risk-ctrl-label">Time Exit (min, 0=off):</span>
+ <input type="number" id="timeExitMinInput" value="0" min="0" max="30" step="1" class="risk-ctrl-input" />
+ <button class="small-btn" onclick="setTimeExit()">Set</button>
+ </div>
+ <div class="risk-ctrl">
+ <span class="risk-ctrl-label">Dead Zone ₹:</span>
+ <input type="number" id="timeExitDzInput" value="5" min="0" max="50" step="1" class="risk-ctrl-input" />
+ </div>
+ </div>
+ <div id="equityCurveChart" class="equity-chart-container"></div>
+ </div>
+ </div>
+ </div><!-- /page-performance -->
+
+ <!-- ═══════════════════════════════════════════
+ PAGE: BACKTEST
+ ═══════════════════════════════════════════ -->
+ <div class="app-page" id="page-backtest">
+ <div class="page-scroll">
+ <div class="panel backtest-section" id="backtestSection">
+ <div class="panel-header">
+ <h3> Backtesting Engine</h3>
+ <div class="bt-controls">
+ <label>Days: <input type="number" id="btDays" value="30" min="5" max="90" class="bt-input" /></label>
+ <label>SL pts: <input type="number" id="btSL" value="20" min="1" max="100" step="1" class="bt-input" /></label>
+ <label>Target pts: <input type="number" id="btTarget" value="40" min="1" max="200" step="1" class="bt-input" /></label>
+ <label>Trail %: <input type="number" id="btTrail" value="50" min="0" max="100" step="5" class="bt-input" /></label>
+ <label>Lots: <input type="number" id="btLots" value="75" min="1" max="500" class="bt-input" /></label>
+ <button id="runBacktestBtn" class="action-btn" onclick="runBacktest()">▶ Run Backtest</button>
+ </div>
+ </div>
+ <div id="btStatus" class="bt-status" style="display:none;"></div>
+ <div class="bt-results" id="btResults" style="display:none;">
+ <div class="bt-metrics-grid" id="btMetrics"></div>
+ <div id="btEquityChart" class="bt-equity-chart"></div>
+ <div class="bt-trades-wrap">
+ <table class="stats-trades-table">
+ <thead>
+ <tr><th>#</th><th>Dir</th><th>Entry</th><th>Exit</th><th>P&L pts</th><th>P&L ₹</th><th>Bars</th><th>Exit Reason</th><th>Quality</th></tr>
+ </thead>
+ <tbody id="btTradesBody"></tbody>
+ </table>
+ </div>
+ </div>
+ </div>
+ </div>
+ </div><!-- /page-backtest -->
+
+ <!-- ═══════════════════════════════════════════
+ PAGE: OI HEATMAP
+ ═══════════════════════════════════════════ -->
+ <div class="app-page" id="page-oi">
+ <div class="page-scroll">
+ <div class="panel oi-section" id="oiSection">
+ <div class="panel-header">
+ <h3> OI Heatmap</h3>
+ <button class="action-btn small-btn" onclick="loadOiHeatmap()">Refresh</button>
+ </div>
+ <div class="oi-summary" id="oiSummary"></div>
+ <div class="oi-heatmap-container" id="oiHeatmapContainer">
+ <div class="oi-placeholder">Click Refresh to load OI data</div>
+ </div>
+ </div>
+ </div>
+ </div><!-- /page-oi -->
+
+ <!-- ═══════════════════════════════════════════
+ PAGE: ML & BACKTEST (combined)
+ ═══════════════════════════════════════════ -->
+ <div class="app-page" id="page-ml">
+ <div class="page-scroll">
+
+ <!-- Inner tab strip -->
+ <div class="ml-tab-strip">
+ <button class="ml-tab-btn active" data-mltab="model" onclick="switchMLTab('model')">ML Model</button>
+ <button class="ml-tab-btn" data-mltab="backtest" onclick="switchMLTab('backtest')">Backtest Engine</button>
+ </div>
+
+ <!-- Tab: ML Model -->
+ <div class="ml-tab-content" id="mltab-model">
+ <div class="panel model-section" id="modelSection">
+ <div class="panel-header">
+ <h3> ML Model</h3>
+ <div class="model-controls">
+ <button class="action-btn" id="retrainBtn" onclick="triggerRetrain()">↺ Retrain Now</button>
+ <label>Schedule:
+ <input type="text" id="retrainScheduleInput" value="09:00" class="bt-input" style="width:60px" />
+ </label>
+ <button class="small-btn" onclick="setRetrainSchedule()">Set</button>
+ </div>
+ </div>
+ <div class="model-info" id="modelInfo"></div>
+ </div>
+ </div><!-- /mltab-model -->
+
+ <!-- Tab: Backtest -->
+ <div class="ml-tab-content" id="mltab-backtest" style="display:none;">
+ <div class="panel backtest-section" id="backtestSection">
+ <div class="panel-header">
+ <h3> Backtesting Engine</h3>
+ <div class="bt-controls">
+ <label>Days: <input type="number" id="btDays" value="30" min="5" max="90" class="bt-input" /></label>
+ <label>SL pts: <input type="number" id="btSL" value="20" min="1" max="100" step="1" class="bt-input" /></label>
+ <label>Target pts: <input type="number" id="btTarget" value="40" min="1" max="200" step="1" class="bt-input" /></label>
+ <label>Trail %: <input type="number" id="btTrail" value="50" min="0" max="100" step="5" class="bt-input" /></label>
+ <label>Lots: <input type="number" id="btLots" value="75" min="1" max="500" class="bt-input" /></label>
+ <button id="runBacktestBtn" class="action-btn" onclick="runBacktest()">▶ Run Backtest</button>
+ </div>
+ </div>
+ <div id="btStatus" class="bt-status" style="display:none;"></div>
+ <div class="bt-results" id="btResults" style="display:none;">
+ <div class="bt-metrics-grid" id="btMetrics"></div>
+ <div id="btEquityChart" class="bt-equity-chart"></div>
+ <div class="bt-trades-wrap">
+ <table class="stats-trades-table">
+ <thead>
+ <tr><th>#</th><th>Dir</th><th>Entry</th><th>Exit</th><th>P&amp;L pts</th><th>P&amp;L ₹</th><th>Bars</th><th>Exit Reason</th><th>Quality</th></tr>
+ </thead>
+ <tbody id="btTradesBody"></tbody>
+ </table>
+ </div>
+ </div>
+ </div>
+ </div><!-- /mltab-backtest -->
+
+ </div>
+ </div><!-- /page-ml -->
+
+ </div><!-- /app-pages -->
+ </div><!-- /app-body -->
+</div><!-- /app-shell -->
+
+<script src="/static/app.js?v=148"></script>
 </body>
 </html>
