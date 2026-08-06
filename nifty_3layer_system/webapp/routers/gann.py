@@ -442,6 +442,288 @@ def gann_seed(symbol: str = Query("NIFTY")):
     }
 
 
+@router.get("/order-blocks")
+def gann_order_blocks(
+    symbol: str = Query("NIFTY"),
+    ce_short_chg_pct: Optional[float] = Query(None),
+    pe_short_chg_pct: Optional[float] = Query(None),
+):
+    """
+    Order blocks for MMM index chart: fresh + nearby/strong mitigated zones,
+    each enriched with OI-at-zone status and expected-move hint.
+    """
+    sym = symbol.upper()
+    try:
+        # 10 sessions of 5m history — OB zones often sit a few days back
+        candles, last_close = _state["fetch_candles"](sym, 5, 10)
+    except Exception as e:
+        _raise_route_error(e, "Candle fetch failed")
+
+    current_spot = float(last_close or 0.0)
+    try:
+        import pandas as pd
+        df = pd.DataFrame(candles)
+        if df.empty:
+            return {"symbol": sym, "spot": current_spot, "blocks": [], "bias": "neutral"}
+        df["timestamp"] = pd.to_datetime(df["time"], unit="s")
+        df = df.set_index("timestamp")
+    except Exception:
+        return {"symbol": sym, "spot": current_spot, "blocks": [], "bias": "neutral"}
+
+    if current_spot <= 0:
+        current_spot = float(df["close"].iloc[-1])
+
+    oc_data = {}
+    try:
+        oc_cfg = (_state.get("oc_underlying") or {}).get(sym)
+        expiry_fn = _state.get("expiry_fn")
+        expiry = expiry_fn(sym) if callable(expiry_fn) else None
+        dhan_client = _state.get("dhan_client")
+        if oc_cfg and expiry and dhan_client:
+            raw_oc = dhan_client.get_option_chain(
+                underlying_scrip=oc_cfg["scrip"],
+                underlying_seg=oc_cfg["seg"],
+                expiry=expiry,
+            )
+            current_spot = float(raw_oc.get("data", {}).get("last_price") or current_spot or 0.0)
+            oc_data = raw_oc.get("data", {}).get("oc", {}) or {}
+    except Exception:
+        pass
+
+    blocks_raw = order_block.detect_for_chart(df, current_spot)
+    serialized = []
+    for ob in blocks_raw:
+        mid = (ob.zone_high + ob.zone_low) / 2.0
+        oi = order_block.zone_oi_status(oc_data, mid)
+        serialized.append(order_block.serialize_ob(ob, current_spot, oi))
+
+    serialized.sort(key=lambda row: (not row.get("in_zone"), not row.get("fresh"), -float(row.get("strength") or 0)))
+
+    # Scalp decision: nearby Gann/BE + OI lean -> named strike + premium plan
+    gann_level_rows = []
+    be_data = None
+    expiry = None
+    try:
+        resolved_seed, _ = _resolve_seed(sym, None)
+        if resolved_seed:
+            gann_level_rows = [
+                {
+                    "angle": l.angle,
+                    "price": l.price,
+                    "direction": l.direction,
+                    "distance": abs(current_spot - l.price),
+                }
+                for l in calculator.get_levels(resolved_seed)
+            ]
+    except Exception:
+        pass
+    try:
+        be_data = _resolve_breakeven(sym) or {}
+    except Exception:
+        be_data = {}
+    try:
+        expiry_fn = _state.get("expiry_fn")
+        expiry = expiry_fn(sym) if callable(expiry_fn) else None
+    except Exception:
+        expiry = None
+
+    from gann import scalp_journal
+    scalp_journal.init_scalp_offer_journal()
+    weights = scalp_journal.load_adaptive_weights(sym)
+    strike_round = 100.0
+    try:
+        strike_round = float(((_state.get("oc_underlying") or {}).get(sym) or {}).get("strike_round") or 100)
+        # Gann path standardizes to 100 for all index scalp offers
+        if sym in ("NIFTY", "SENSEX", "BANKNIFTY"):
+            strike_round = 100.0
+    except Exception:
+        strike_round = 100.0
+
+    prefer_itm = bool(weights.get("prefer_itm"))
+    # Prefer fresh strikes — exclude strikes already suggested today (EoD dedupe)
+    ce_exclude, pe_exclude = [], []
+    try:
+        atm_guess = round(current_spot / strike_round) * strike_round if current_spot > 0 else 0
+        for i in range(-4, 5):
+            sk = atm_guess + i * strike_round
+            if sk > 0 and scalp_journal.is_strike_offered_today(sym, "CE", sk):
+                ce_exclude.append(sk)
+            if sk > 0 and scalp_journal.is_strike_offered_today(sym, "PE", sk):
+                pe_exclude.append(sk)
+    except Exception:
+        ce_exclude, pe_exclude = [], []
+
+    ce_contract = scalp_journal.resolve_scalp_contract(
+        spot=current_spot,
+        side="CE",
+        oc_data=oc_data,
+        strike_round=strike_round,
+        prefer_itm=prefer_itm,
+        fallback_ltp=float((be_data or {}).get("ce_ltp") or 0),
+        symbol=sym,
+        exclude_strikes=ce_exclude,
+    )
+    pe_contract = scalp_journal.resolve_scalp_contract(
+        spot=current_spot,
+        side="PE",
+        oc_data=oc_data,
+        strike_round=strike_round,
+        prefer_itm=prefer_itm,
+        fallback_ltp=float((be_data or {}).get("pe_ltp") or 0),
+        symbol=sym,
+        exclude_strikes=pe_exclude,
+    )
+    ce_contract["expiry"] = expiry or ""
+    pe_contract["expiry"] = expiry or ""
+    be_enriched = dict(be_data or {})
+    if ce_contract.get("ltp"):
+        be_enriched["ce_ltp"] = ce_contract["ltp"]
+    if pe_contract.get("ltp"):
+        be_enriched["pe_ltp"] = pe_contract["ltp"]
+    be_enriched["atm_strike"] = ce_contract.get("atm") or pe_contract.get("atm") or be_enriched.get("atm_strike")
+    # Preserve session premium seeds for momentum vs live LTP
+    be_enriched["seed_ce_ltp"] = float((be_data or {}).get("ce_ltp") or 0)
+    be_enriched["seed_pe_ltp"] = float((be_data or {}).get("pe_ltp") or 0)
+
+    # Realistic market regime inputs (day trend vs PREV CLOSE + OI + premium momentum)
+    market_ctx = {"day_change_pct": None, "session_change_pct": None, "total_ce_oi": 0.0, "total_pe_oi": 0.0, "pcr": None}
+    try:
+        # Official day% = vs previous session close (matches header), not Gann seed
+        import pandas as pd
+        if len(df) >= 2:
+            day_col = df.index.date if hasattr(df.index, "date") else pd.to_datetime(df.index).date
+            daily_close = df.groupby(day_col)["close"].last()
+            if len(daily_close) >= 2:
+                prev_close = float(daily_close.iloc[-2])
+                if prev_close > 0 and current_spot > 0:
+                    market_ctx["day_change_pct"] = round((current_spot - prev_close) / prev_close * 100.0, 3)
+                    market_ctx["prev_close"] = round(prev_close, 2)
+    except Exception:
+        pass
+    try:
+        seed_px = float((be_data or {}).get("seed_price") or 0)
+        if seed_px <= 0:
+            try:
+                seed_px = float(_resolve_seed(sym, None)[0] or 0)
+            except Exception:
+                seed_px = 0.0
+        if seed_px > 0 and current_spot > 0:
+            market_ctx["session_change_pct"] = round((current_spot - seed_px) / seed_px * 100.0, 3)
+            # Fallback only if prev-close day% missing
+            if market_ctx.get("day_change_pct") is None:
+                market_ctx["day_change_pct"] = market_ctx["session_change_pct"]
+    except Exception:
+        pass
+    try:
+        tot_ce = tot_pe = 0.0
+        for _k, row in (oc_data or {}).items():
+            ce = (row or {}).get("ce") or (row or {}).get("CE") or {}
+            pe = (row or {}).get("pe") or (row or {}).get("PE") or {}
+            tot_ce += float(ce.get("oi") or 0)
+            tot_pe += float(pe.get("oi") or 0)
+        market_ctx["total_ce_oi"] = tot_ce
+        market_ctx["total_pe_oi"] = tot_pe
+        if tot_ce > 0:
+            market_ctx["pcr"] = round(tot_pe / tot_ce, 3)
+        seed_ce = float(be_enriched.get("seed_ce_ltp") or 0)
+        seed_pe = float(be_enriched.get("seed_pe_ltp") or 0)
+        live_ce = float(be_enriched.get("ce_ltp") or 0)
+        live_pe = float(be_enriched.get("pe_ltp") or 0)
+        if seed_ce > 0 and live_ce > 0:
+            market_ctx["ce_premium_chg_pct"] = round((live_ce - seed_ce) / seed_ce * 100.0, 2)
+        if seed_pe > 0 and live_pe > 0:
+            market_ctx["pe_premium_chg_pct"] = round((live_pe - seed_pe) / seed_pe * 100.0, 2)
+        # Live short-term premium expansion from MMM option charts (last few bars)
+        if ce_short_chg_pct is not None:
+            market_ctx["ce_short_chg_pct"] = float(ce_short_chg_pct)
+        if pe_short_chg_pct is not None:
+            market_ctx["pe_short_chg_pct"] = float(pe_short_chg_pct)
+    except Exception:
+        pass
+
+    decision = order_block.build_trade_decision(
+        serialized,
+        current_spot,
+        gann_levels=gann_level_rows,
+        breakeven=be_enriched,
+        contract={
+            "contracts": {"CE": ce_contract, "PE": pe_contract},
+            "expiry": expiry or "",
+            "market": market_ctx,
+        },
+        adaptive=weights,
+        symbol=sym,
+    )
+
+    # EoD strike dedupe: never keep BUY/PREPARE on a strike already offered today
+    try:
+        from gann.intelligent_suggestion import apply_eod_strike_dedupe
+        plan = (decision or {}).get("premium_plan") or {}
+        side = str(plan.get("side") or "").upper()
+        strike = float(plan.get("strike") or 0)
+        if side in ("CE", "PE") and strike > 0:
+            already = scalp_journal.is_strike_offered_today(sym, side, strike)
+            decision = apply_eod_strike_dedupe(decision, symbol=sym, already_offered=already)
+    except Exception:
+        pass
+
+    try:
+        scalp_journal.journal_scalp_offer(sym, decision, expiry=expiry)
+    except Exception:
+        pass
+
+    # Attach intelligent strike metadata for UI/debug
+    try:
+        if isinstance(decision, dict):
+            decision["intelligence"] = {
+                "ce_contract": {
+                    "strike": ce_contract.get("strike"),
+                    "ltp": ce_contract.get("ltp"),
+                    "gann_center": ce_contract.get("gann_center"),
+                    "gann_high": ce_contract.get("gann_high"),
+                    "upside_pts": ce_contract.get("upside_pts"),
+                    "in_gann_range": ce_contract.get("in_gann_range"),
+                    "reason": ce_contract.get("reason"),
+                },
+                "pe_contract": {
+                    "strike": pe_contract.get("strike"),
+                    "ltp": pe_contract.get("ltp"),
+                    "gann_center": pe_contract.get("gann_center"),
+                    "gann_high": pe_contract.get("gann_high"),
+                    "upside_pts": pe_contract.get("upside_pts"),
+                    "in_gann_range": pe_contract.get("in_gann_range"),
+                    "reason": pe_contract.get("reason"),
+                },
+                "excluded_today": {"CE": ce_exclude, "PE": pe_exclude},
+            }
+    except Exception:
+        pass
+
+    return {
+        "symbol": sym,
+        "spot": current_spot,
+        "bias": (decision or {}).get("bias") or order_block.ob_bias(blocks_raw),
+        "market": market_ctx,
+        "decision": decision,
+        "blocks": serialized,
+        "adaptive": {
+            "samples": weights.get("samples"),
+            "win_rate": weights.get("win_rate"),
+            "avg_pnl": weights.get("avg_pnl"),
+            "updated_at": weights.get("updated_at"),
+            "symbol": weights.get("symbol"),
+            "scalp_label": weights.get("scalp_label"),
+            "premium_t1": weights.get("premium_t1"),
+            "premium_t2": weights.get("premium_t2"),
+        },
+        "counts": {
+            "fresh": sum(1 for b in serialized if b.get("fresh")),
+            "huge_mitigated": sum(1 for b in serialized if (not b.get("fresh")) and b.get("huge")),
+            "total": len(serialized),
+        },
+    }
+
+
 @router.get("/trade-debug")
 def gann_trade_debug(symbol: str = Query("NIFTY")):
     sym = symbol.upper()

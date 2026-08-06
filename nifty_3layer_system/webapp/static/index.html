@@ -4,7 +4,7 @@
  <meta charset="UTF-8" />
  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
  <title>NIFTY Scalping Engine</title>
-<link rel="stylesheet" href="/static/styles.css?v=79" />
+<link rel="stylesheet" href="/static/styles.css?v=90" />
  <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -172,13 +172,8 @@
  <button class="trade-sym-btn" data-symbol="BANKNIFTY" aria-pressed="false">BANKNIFTY</button>
  </div>
  <div id="mmmTradeStatusBar" class="mmm-trade-status-bar" style="display:none;">
- <div id="mmmTradeStatusCard" class="mmm-trade-status-card tone-pending">
- <div class="mmm-trade-status-top">
- <span id="mmmTradeStatusTitle" class="mmm-trade-status-title">Setup Monitor</span>
- <span id="mmmTradeStatusChip" class="mmm-trade-status-chip">Waiting</span>
- </div>
- <div id="mmmTradeStatusHeadline" class="mmm-trade-status-headline">Waiting for MMM trade context.</div>
- <div id="mmmTradeStatusDetail" class="mmm-trade-status-detail">The panel will show the best current setup stage for the selected symbol.</div>
+ <div id="mmmObStrip" class="mmm-ob-strip mmm-ob-strip--top" aria-live="polite">
+ <div class="mmm-ob-strip-empty">Loading trade suggestion…</div>
  </div>
  </div>
  </div>
@@ -398,6 +393,7 @@
  </div>
  <button type="button" class="small-btn" onclick="mmmResetIndexLines()">Reset Index Lines</button>
  <button id="mmmLabelToggle" type="button" class="small-btn mmm-label-toggle" onclick="mmmToggleLineLabels()">Labels Off</button>
+ <button id="mmmObToggle" type="button" class="small-btn mmm-ob-toggle is-active" onclick="mmmToggleOrderBlocks()" title="Show order block zones on index chart">OB On</button>
  <button class="small-btn" onclick="mmmRefresh()">&#8635;</button>
  </div>
 
@@ -449,6 +445,7 @@
  <button type="button" class="gann-sell-btn mmm-opt-trade-btn" onclick="mmmTradeOption('CE', 'sell')">SELL</button>
  </div>
  <button type="button" class="small-btn" onclick="mmmResetCeLines()">Reset Lines</button>
+ <span class="mmm-opt-sl-badge" id="mmmCeSlBadge" title="Click, then click a price on the CE chart to set SL">Set SL</span>
  <span class="mmm-opt-ltp-ce" id="mmmCeLtp">--</span>
  </div>
  </div>
@@ -465,6 +462,7 @@
  <button type="button" class="gann-sell-btn mmm-opt-trade-btn" onclick="mmmTradeOption('PE', 'sell')">SELL</button>
  </div>
  <button type="button" class="small-btn" onclick="mmmResetPeLines()">Reset Lines</button>
+ <span class="mmm-opt-sl-badge" id="mmmPeSlBadge" title="Click, then click a price on the PE chart to set SL">Set SL</span>
  <span class="mmm-opt-ltp-pe" id="mmmPeLtp">--</span>
  </div>
  </div>
@@ -824,6 +822,6 @@
  </div><!-- /app-body -->
 </div><!-- /app-shell -->
 
-<script src="/static/app.js?v=148"></script>
+<script src="/static/app.js?v=166"></script>
 </body>
 </html>

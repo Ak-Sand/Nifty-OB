@@ -117,12 +117,17 @@ _HARD_STOP_KILL_REASONS: Set[str] = {
     "LIVE_UNREALIZED_LOSS_LIMIT",
     "LIVE_DAILY_LOSS_LIMIT",
 }
-_TRAILING_SL_PCT: float = 0.50     # Trail SL by 50% of move in favor
+_TRAILING_SL_PCT: float = 0.50     # Once armed, lock 50% of favorable move
+_TRAIL_ARM_PCT: float = 0.10       # Need +10% of entry in profit before trailing arms
+_TRAIL_ARM_ABS: float = 5.0        # Or at least ₹5 premium move
+_TRAIL_BUFFER_PCT: float = 0.04    # Keep trail at least 4% below live LTP
 _EXPIRY_CACHE: Dict[str, Dict[str, Any]] = {}
 _EXPIRY_CACHE_TTL_SECONDS: int = 4 * 60 * 60
 
 # ── Live Trading State ──
 _TRADING_MODE: str = "paper"        # "paper" or "live"
+_TRADING_MODE_FILE = Path("data/trading_mode.json")
+_POSITION_RISK_FILE = Path("data/position_risk.json")
 dhan_order_client: Optional["DhanOrderClient"] = None
 try:
     dhan_order_client = DhanOrderClient()
@@ -135,6 +140,73 @@ except Exception as _oc_err:
 # ── Position SL/Target tracking ──
 # posId → {"sl": float, "target": float, "trail_high": float, "trailing_sl": float}
 _POSITION_RISK: Dict[int, dict] = {}
+
+
+def _save_trading_mode_state() -> None:
+    try:
+        _TRADING_MODE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _TRADING_MODE_FILE.write_text(json.dumps({"mode": _TRADING_MODE}), encoding="utf-8")
+    except Exception as e:
+        logger.debug(f"trading mode save skipped: {e}")
+
+
+def _load_trading_mode_state() -> None:
+    global _TRADING_MODE
+    try:
+        if not _TRADING_MODE_FILE.exists():
+            return
+        data = json.loads(_TRADING_MODE_FILE.read_text(encoding="utf-8") or "{}")
+        mode = str((data or {}).get("mode") or "paper").strip().lower()
+        if mode in ("paper", "live"):
+            if mode == "live" and dhan_order_client is None:
+                _TRADING_MODE = "paper"
+            else:
+                _TRADING_MODE = mode
+            logger.info(f"Restored trading mode → {_TRADING_MODE.upper()}")
+    except Exception as e:
+        logger.debug(f"trading mode load skipped: {e}")
+
+
+def _save_position_risk_state() -> None:
+    try:
+        _POSITION_RISK_FILE.parent.mkdir(parents=True, exist_ok=True)
+        payload = {str(k): v for k, v in _POSITION_RISK.items()}
+        _POSITION_RISK_FILE.write_text(json.dumps(payload), encoding="utf-8")
+    except Exception as e:
+        logger.debug(f"position risk save skipped: {e}")
+
+
+def _load_position_risk_state() -> None:
+    """Restore SL/target map and drop entries for already-closed positions."""
+    global _POSITION_RISK
+    try:
+        if not _POSITION_RISK_FILE.exists():
+            return
+        data = json.loads(_POSITION_RISK_FILE.read_text(encoding="utf-8") or "{}")
+        loaded: Dict[int, dict] = {}
+        for key, val in (data or {}).items():
+            try:
+                loaded[int(key)] = dict(val or {})
+            except Exception:
+                continue
+        if not loaded:
+            _POSITION_RISK = {}
+            return
+        open_ids = set()
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            cur = conn.cursor()
+            cur.execute("SELECT id FROM option_positions WHERE status = 'OPEN'")
+            open_ids = {int(r[0]) for r in cur.fetchall()}
+            conn.close()
+        except Exception:
+            open_ids = set(loaded.keys())
+        _POSITION_RISK = {pid: risk for pid, risk in loaded.items() if pid in open_ids}
+        if len(_POSITION_RISK) != len(loaded):
+            _save_position_risk_state()
+        logger.info(f"Restored position risk for {len(_POSITION_RISK)} open position(s)")
+    except Exception as e:
+        logger.debug(f"position risk load skipped: {e}")
 
 # ── Model Retraining State ──
 _RETRAIN_STATUS: Dict = {"last_run": None, "running": False, "result": None, "schedule": "09:00"}
@@ -771,7 +843,8 @@ async def _auto_sl_target_worker():
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
             cur.execute("""
-                SELECT id, symbol, option_type, strike, security_id, entry_ltp, entry_time, lot_size, num_lots, trade_mode
+                SELECT id, symbol, option_type, strike, security_id, entry_ltp, entry_time,
+                       lot_size, num_lots, trade_mode, current_ltp
                 FROM option_positions WHERE status = 'OPEN' AND security_id > 0
             """)
             rows = cur.fetchall()
@@ -787,7 +860,15 @@ async def _auto_sl_target_worker():
                 sec_id = str(row["security_id"])
                 ltp = OPTION_LTP_CACHE.get(sec_id)
                 if ltp is None:
-                    continue
+                    # Fallback to last synced DB LTP so SL can still fire if stream hiccups
+                    try:
+                        db_ltp = float(row.get("current_ltp") or 0)
+                    except Exception:
+                        db_ltp = 0.0
+                    if db_ltp > 0:
+                        ltp = db_ltp
+                    else:
+                        continue
 
                 pos_id = row["id"]
                 entry = row["entry_ltp"]
@@ -820,21 +901,34 @@ async def _auto_sl_target_worker():
                 sl = risk.get("trailing_sl") or risk.get("sl")
                 target = risk.get("target")
                 trail_high = risk.get("trail_high", entry)
+                base_sl = float(risk.get("sl") or 0.0)
 
-                # ── Trailing SL update ──
+                # ── Trailing SL update (ONLY after meaningful profit) ──
+                # Bug fix: previously ANY tick above entry raised trailing_sl to
+                # ~entry, so the next bid flicker fired SL_HIT immediately.
                 if ltp > trail_high:
-                    risk["trail_high"] = ltp
-                    move = ltp - entry
-                    if move > 0:
-                        new_trailing_sl = entry + (move * _TRAILING_SL_PCT)
-                        if new_trailing_sl > (risk.get("trailing_sl") or 0):
-                            risk["trailing_sl"] = round(new_trailing_sl, 2)
-                            sl = risk["trailing_sl"]
+                    risk["trail_high"] = float(ltp)
+                    trail_high = float(ltp)
+
+                move = float(trail_high) - float(entry)
+                arm_need = max(_TRAIL_ARM_ABS, float(entry) * _TRAIL_ARM_PCT)
+                if move >= arm_need and entry > 0:
+                    locked = float(entry) + (move * _TRAILING_SL_PCT)
+                    # Never place trail on top of live LTP — leave noise buffer
+                    max_trail = float(ltp) * (1.0 - _TRAIL_BUFFER_PCT)
+                    new_trailing_sl = min(locked, max_trail)
+                    # Only ratchet UP from the protective SL / prior trail
+                    floor = max(base_sl, float(risk.get("trailing_sl") or 0.0))
+                    if new_trailing_sl > floor and new_trailing_sl < float(ltp):
+                        risk["trailing_sl"] = round(new_trailing_sl, 2)
+                        sl = risk["trailing_sl"]
+                        _save_position_risk_state()
 
                 # ── Check SL hit ──
-                if sl and ltp <= sl:
-                    pnl = (ltp - entry) * lot_size
-                    if not await _auto_exit_managed_position(row, ltp, round(pnl, 2), "SL_HIT"):
+                # Active stop may be trailing_sl above entry (profit lock) — that is valid.
+                if sl and float(ltp) <= float(sl):
+                    pnl = (float(ltp) - float(entry)) * lot_size
+                    if not await _auto_exit_managed_position(row, float(ltp), round(pnl, 2), "SL_HIT"):
                         continue
                     msg = f"⛔ <b>SL HIT</b>\n{row['option_type']} {row['strike']} x{row['num_lots'] or 1}\nEntry: ₹{entry} → Exit: ₹{ltp}\nP&L: ₹{pnl:.2f}"
                     asyncio.create_task(_send_telegram(msg))
@@ -874,6 +968,7 @@ async def _auto_exit_position(pos_id: int, exit_ltp: float, pnl: float, outcome:
         conn.close()
         # Clean up risk tracking
         _POSITION_RISK.pop(pos_id, None)
+        _save_position_risk_state()
         logger.info(f"✓ AUTO EXIT [{outcome}]: ID:{pos_id} | Exit: {exit_ltp} | P&L: ₹{pnl}")
     except Exception as e:
         logger.error(f"Auto exit error for pos {pos_id}: {e}")
@@ -1951,6 +2046,8 @@ async def startup_event():
     global _event_loop
     _event_loop = asyncio.get_event_loop()
     _load_kill_switch_state()  # Restore kill switch state from previous session
+    _load_trading_mode_state()  # Keep LIVE/PAPER across restarts
+    _load_position_risk_state()  # Keep SL/target for open positions
     asyncio.create_task(asyncio.to_thread(_load_lot_sizes))
     asyncio.create_task(_start_dhan_stream())
     asyncio.create_task(_option_subscription_worker())
@@ -2282,23 +2379,63 @@ def set_position_risk(req: SetRiskReq):
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
-    cursor.execute("SELECT id, entry_ltp, security_id FROM option_positions WHERE id = ? AND status = 'OPEN'", (req.position_id,))
+    cursor.execute(
+        "SELECT id, entry_ltp, security_id FROM option_positions WHERE id = ? AND status = 'OPEN'",
+        (req.position_id,),
+    )
     row = cursor.fetchone()
     conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="Position not found or closed")
 
-    entry = row["entry_ltp"]
-    existing = _POSITION_RISK.get(req.position_id, {})
+    entry = float(row["entry_ltp"] or 0.0)
+    existing = dict(_POSITION_RISK.get(req.position_id, {}) or {})
     if req.sl is not None:
-        existing["sl"] = req.sl
-        existing["trailing_sl"] = req.sl  # Initialize trailing SL to manual SL
+        sl_val = round(float(req.sl), 2)
+        if entry > 0 and sl_val >= entry:
+            raise HTTPException(
+                status_code=400,
+                detail=f"SL ({sl_val}) must be below entry ({entry})",
+            )
+        # Allow SL up to ~1% under entry
+        if entry > 0 and sl_val > entry * 0.99:
+            raise HTTPException(
+                status_code=400,
+                detail=f"SL too tight vs entry {entry} — leave at least ~1% room",
+            )
+        existing["sl"] = sl_val
+        existing["trailing_sl"] = sl_val
+        # Reset trail high so the worker cannot instantly overwrite a manual SL
+        # with an old peak-based trailing level.
+        live_ltp = None
+        try:
+            sec_id = str(row["security_id"] or "")
+            if sec_id:
+                live_ltp = OPTION_LTP_CACHE.get(sec_id)
+        except Exception:
+            live_ltp = None
+        if live_ltp is not None and float(live_ltp) > 0:
+            existing["trail_high"] = float(live_ltp)
+        else:
+            existing["trail_high"] = entry
+        existing["sl_manual"] = True
     if req.target is not None:
-        existing["target"] = req.target
-    existing["trail_high"] = existing.get("trail_high", entry)
+        tgt = float(req.target)
+        if entry > 0 and tgt <= entry:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Target ({tgt}) must be above entry ({entry})",
+            )
+        existing["target"] = tgt
+    if "trail_high" not in existing:
+        existing["trail_high"] = entry
     _POSITION_RISK[req.position_id] = existing
+    _save_position_risk_state()
 
-    logger.info(f"✓ Risk set: ID:{req.position_id} | SL:{existing.get('sl')} | Target:{existing.get('target')}")
+    logger.info(
+        f"Risk set: ID:{req.position_id} | SL:{existing.get('sl')} | "
+        f"TrailSL:{existing.get('trailing_sl')} | Target:{existing.get('target')}"
+    )
     return {"position_id": req.position_id, "risk": existing}
 
 
@@ -2306,6 +2443,8 @@ def set_position_risk(req: SetRiskReq):
 def remove_position_risk(req: SetRiskReq):
     """Remove SL/Target monitoring for a position."""
     removed = _POSITION_RISK.pop(req.position_id, None)
+    if removed is not None:
+        _save_position_risk_state()
     return {"position_id": req.position_id, "removed": removed is not None}
 
 
@@ -4075,6 +4214,7 @@ def exit_position(req: ExitPositionReq):
         conn.commit()
         conn.close()
         _POSITION_RISK.pop(req.position_id, None)  # Clean up risk tracking
+        _save_position_risk_state()
         logger.info(f"✓ Position FULL EXIT: ID:{req.position_id} | {pos['option_type']} {pos['strike']} x{total_num_lots} | Exit: {exit_ltp} | P&L: ₹{pnl:.2f}")
         if _event_loop:
             emoji = '✅' if pnl >= 0 else '❌'
@@ -4215,6 +4355,7 @@ def set_trading_mode(req: TradingModeReq):
     if mode == "live" and dhan_order_client is None:
         raise HTTPException(status_code=503, detail="Live trading unavailable — DhanOrderClient failed to initialize")
     _TRADING_MODE = mode
+    _save_trading_mode_state()
     logger.info(f"🔄 Trading mode → {mode.upper()}")
     return {"mode": _TRADING_MODE, "message": f"Switched to {mode.upper()} mode"}
 
@@ -4709,6 +4850,7 @@ def _execute_live_exit_order(
         conn.commit()
         conn.close()
         _POSITION_RISK.pop(req.position_id, None)
+        _save_position_risk_state()
         logger.info(f"✅ LIVE EXIT TRADED: {req.option_type} {req.strike} | Entry: {entry_ltp} → Exit: {exit_price} | P&L: ₹{pnl:.2f}")
 
         if _event_loop:

@@ -1493,6 +1493,7 @@ async function switchSymbol(symbol) {
   _mmmClearGridLines();
   _mmmClearChartOverlayLines();
   _mmmClearBreakevenLines();
+  _mmmClearOrderBlockLines();
   if (_mmmCandleSeries) _mmmCandleSeries.setData([]);
   if (_mmmCeSeries) _mmmCeSeries.setData([]);
   if (_mmmPeSeries) _mmmPeSeries.setData([]);
@@ -2909,7 +2910,7 @@ async function fetchLiveOrderBook() {
   } catch (e) { console.warn('fetchLiveOrderBook:', e); }
 }
 
-async function _pollOrderStatus(orderId, optionType, strike, qty, totalLots, securityId, symbol) {
+async function _pollOrderStatus(orderId, optionType, strike, qty, totalLots, securityId, symbol, attachDefaultSl = false) {
   // Poll every 2s up to 15 times (30s total) for PENDING/TRANSIT orders
   for (let i = 0; i < 15; i++) {
     await new Promise(r => setTimeout(r, 2000));
@@ -2930,7 +2931,7 @@ async function _pollOrderStatus(orderId, optionType, strike, qty, totalLots, sec
         _renderOrderBook();
         // Tell backend to create the position in DB (backend returned PENDING earlier, so no position exists yet)
         try {
-          await fetch('/api/live/confirm-fill', {
+          const confirmRes = await fetch('/api/live/confirm-fill', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -2945,9 +2946,15 @@ async function _pollOrderStatus(orderId, optionType, strike, qty, totalLots, sec
               exchange_segment: (activeSymbol === 'SENSEX') ? 'BSE_FNO' : 'NSE_FNO',
             })
           });
+          if (attachDefaultSl && confirmRes.ok) {
+            const confirmData = await confirmRes.json().catch(() => ({}));
+            if (confirmData.position_id) {
+              await _attachDefaultPositionSl(confirmData.position_id, optionType, fillPrice, strike);
+            }
+          }
         } catch (ce) { console.warn('confirm-fill error:', ce); }
         fetchLiveFunds();
-        loadPositions();
+        await loadPositions();
         if (ocData) renderOptionChain(ocData);
         return;
       } else if (st === 'REJECTED') {
@@ -2990,13 +2997,14 @@ async function enterPosition(optionType, strike, ltp, securityId, lotSizePerLot,
     const totalLots = (lotSizePerLot || 1) * qty;
     const requestedOrderType = String(orderOptions?.orderType || 'MARKET').toUpperCase();
     const requestedPrice = requestedOrderType === 'LIMIT' ? Number(orderOptions?.price || ltp || 0) : 0;
+    const attachDefaultSl = !!orderOptions?.attachDefaultSl;
     console.log(`[enterPosition] mode=${tradingMode} | ${optionType} ${strike} @ ${ltp} | secId=${securityId} | lots=${totalLots}`);
 
     // ── Double-click guard (3s cooldown) ──
     const now = Date.now();
     if (now - _lastOrderTime < 3000) {
       showOutcomeToast('WAIT', 'Cooldown — wait 3s between orders', 0);
-      return;
+      return null;
     }
     _lastOrderTime = now;
 
@@ -3005,7 +3013,7 @@ async function enterPosition(optionType, strike, ltp, securityId, lotSizePerLot,
       const exchSeg = (activeSymbol === 'SENSEX') ? 'BSE_FNO' : 'NSE_FNO';
       if (requestedOrderType === 'LIMIT' && !(requestedPrice > 0)) {
         showOutcomeToast('ERROR', `No valid ${optionType} quote available for a limit order`, 0);
-        return;
+        return null;
       }
       console.log(`[LIVE ORDER] ${exchSeg} | ${requestedOrderType} | ${optionType} ${strike} x${totalLots}`);
       showOutcomeToast(
@@ -3038,11 +3046,11 @@ async function enterPosition(optionType, strike, ltp, securityId, lotSizePerLot,
           const err = await res.json();
           alertSoundKillSwitch();
           showOutcomeToast('BLOCKED', err.detail || 'Kill switch active', 0);
-          return;
+          return null;
         }
         const err = await res.json().catch(() => ({}));
         showOutcomeToast('ERROR', err.detail || `Order failed (${res.status})`, 0);
-        return;
+        return null;
       }
 
       const data = await res.json();
@@ -3055,33 +3063,36 @@ async function enterPosition(optionType, strike, ltp, securityId, lotSizePerLot,
         showOutcomeToast('LIVE ✅', `TRADED: ${optionType} ${strike} x${qty} @ ₹${fillPrice.toFixed(2)} | Order: ${data.order_id}`, fillPrice);
         fetchLiveFunds();
         _addToOrderBook({ ...data, option_type: optionType, strike });
+        if (attachDefaultSl && data.position_id) {
+          await _attachDefaultPositionSl(data.position_id, optionType, fillPrice, strike);
+        }
       } else if (data.order_status === 'CANCELLED') {
         const reason = data.message || 'Limit price did not fill and the order was cancelled';
         showOutcomeToast('CANCELLED', `${optionType} ${strike} | ${reason}`, 0);
         _addToOrderBook({ ...data, option_type: optionType, strike, message: reason });
-        return;
+        return null;
       } else if (data.order_status === 'REJECTED') {
         const reason = data.message || 'Order rejected by exchange';
         showOutcomeToast('REJECTED', `${optionType} ${strike} | ${reason}`, 0);
         _addToOrderBook({ ...data, option_type: optionType, strike, message: reason });
-        return;
+        return null;
       } else if (data.order_status === 'PENDING' || data.order_status === 'TRANSIT') {
         // Still pending/in-transit after 5s — start frontend polling
         showOutcomeToast('PENDING', `Order pending: ${data.order_id} — polling...`, 0);
         _addToOrderBook({ ...data, option_type: optionType, strike });
-        _pollOrderStatus(data.order_id, optionType, strike, qty, totalLots, securityId, activeSymbol);
-        return;
+        _pollOrderStatus(data.order_id, optionType, strike, qty, totalLots, securityId, activeSymbol, attachDefaultSl);
+        return data;
       } else if (data.order_status === 'FAILED') {
         showOutcomeToast('FAIL', data.error || 'Order placement failed', 0);
-        return;
+        return null;
       } else {
         showOutcomeToast('FAIL', data.error || data.message || 'Unknown order status', 0);
-        return;
+        return null;
       }
 
-      loadPositions();
+      await loadPositions();
       if (ocData) renderOptionChain(ocData);
-      return;
+      return data;
     }
 
     // ── PAPER MODE — existing paper tracking ──
@@ -3103,18 +3114,23 @@ async function enterPosition(optionType, strike, ltp, securityId, lotSizePerLot,
         const err = await res.json();
         alertSoundKillSwitch();
         showOutcomeToast('BLOCKED', err.detail || 'Kill switch active', 0);
-        return;
+        return null;
       }
       throw new Error(res.status);
     }
     const data = await res.json();
     alertSoundEntry();
     showOutcomeToast('ENTRY', `${optionType} ${strike} x${qty} lot${qty>1?'s':''} | ₹${(ltp * totalLots).toFixed(2)}`, ltp);
-    loadPositions();
+    if (attachDefaultSl && data.id) {
+      await _attachDefaultPositionSl(data.id, optionType, ltp, strike);
+    }
+    await loadPositions();
     if (ocData) renderOptionChain(ocData);
+    return data;
   } catch (e) {
     console.error('enterPosition fail:', e);
     showOutcomeToast('ERROR', `Entry failed: ${e.message || e}`, 0);
+    return null;
   }
 }
 
@@ -3296,6 +3312,9 @@ function _renderScalpxPositions(positions) {
     const pnlSign = pnl >= 0 ? '+' : '';
     const curLtp = Number(p.current_ltp) || Number(p.entry_ltp) || 0;
     const lotQty = _positionPanelQty(p.id, 'pos');
+    const risk = _positionRiskCache[p.id] || {};
+    const slVal = _mmmEffectiveRiskSl(risk);
+    const tgtVal = Number(risk.target || 0);
     return `<div class="pos-row" data-posid="${p.id}">
       <div class="pos-info-line">
         <span class="pos-type ${p.option_type.toLowerCase()}">${p.option_type} ${p.strike} x${lots}</span>
@@ -3304,8 +3323,8 @@ function _renderScalpxPositions(positions) {
         <span class="pos-pnl ${pnlClass}">${pnlSign}₹${pnl.toFixed(2)}</span>
       </div>
       <div class="pos-risk-line">
-        <input type="number" class="pos-risk-input" id="${_positionFieldId('pos', 'sl', p.id)}" placeholder="SL" step="0.5" title="Stop Loss price" />
-        <input type="number" class="pos-risk-input" id="${_positionFieldId('pos', 'target', p.id)}" placeholder="Target" step="0.5" title="Target price" />
+        <input type="number" class="pos-risk-input" id="${_positionFieldId('pos', 'sl', p.id)}" placeholder="SL" step="0.5" title="Stop Loss price" value="${slVal > 0 ? slVal : ''}" />
+        <input type="number" class="pos-risk-input" id="${_positionFieldId('pos', 'target', p.id)}" placeholder="Target" step="0.5" title="Target price" value="${tgtVal > 0 ? tgtVal : ''}" />
         <button class="pos-risk-btn" onclick="setPositionRisk(${p.id}, 'pos')" title="Set SL/Target for auto-exit">🛡️</button>
       </div>
       <div class="pos-controls-line">
@@ -3363,6 +3382,9 @@ function _renderMmmPositions(positions) {
     const lotQty = _positionPanelQty(p.id, 'mmmPos');
     const pnlClass = pnl >= 0 ? 'profit' : 'loss';
     const lotsLabel = `${lots} lot${lots > 1 ? 's' : ''}`;
+    const risk = _positionRiskCache[p.id] || {};
+    const slVal = _mmmEffectiveRiskSl(risk);
+    const tgtVal = Number(risk.target || 0);
     return `<article class="mmm-pos-card" data-posid="${p.id}">
       <div class="mmm-pos-top">
         <div class="mmm-pos-title-wrap">
@@ -3384,8 +3406,8 @@ function _renderMmmPositions(positions) {
         <div class="mmm-pos-metric"><span>Premium</span><strong>${_formatPositionMoney(premium)}</strong></div>
       </div>
       <div class="mmm-pos-risk-row">
-        <input type="number" class="pos-risk-input" id="${_positionFieldId('mmmPos', 'sl', p.id)}" placeholder="SL" step="0.5" title="Stop Loss price" />
-        <input type="number" class="pos-risk-input" id="${_positionFieldId('mmmPos', 'target', p.id)}" placeholder="Target" step="0.5" title="Target price" />
+        <input type="number" class="pos-risk-input" id="${_positionFieldId('mmmPos', 'sl', p.id)}" placeholder="SL" step="0.5" title="Stop Loss price" value="${slVal > 0 ? slVal : ''}" />
+        <input type="number" class="pos-risk-input" id="${_positionFieldId('mmmPos', 'target', p.id)}" placeholder="Target" step="0.5" title="Target price" value="${tgtVal > 0 ? tgtVal : ''}" />
         <button class="pos-risk-btn" onclick="setPositionRisk(${p.id}, 'mmmPos')" title="Set SL/Target for auto-exit">🛡️</button>
       </div>
       <div class="mmm-pos-actions">
@@ -3539,7 +3561,9 @@ async function loadPositions() {
       newMap[p.id] = p;
     });
     activePositions = newMap;
+    await _hydratePositionRiskCache();
     _renderPositionsPanels(positions);
+    _mmmSyncTradeSlLinesFromPositions();
   } catch (e) {
     if (!_isAuthPauseActive()) console.error('loadPositions fail:', e);
   }
@@ -3677,11 +3701,15 @@ function _handleServerAlert(msg) {
   if (at === 'SL_HIT') {
     alertSoundSL();
     showOutcomeToast('SL HIT', `${msg.option_type} ${msg.strike} | P&L: ₹${msg.pnl?.toFixed(2)}`, msg.ltp || 0);
+    if (msg.position_id) delete _positionRiskCache[Number(msg.position_id)];
+    _mmmSyncTradeSlLinesFromPositions();
     loadPositions();
     setTimeout(loadStats, 1000);
   } else if (at === 'TARGET_HIT') {
     alertSoundTarget();
     showOutcomeToast('TARGET', `${msg.option_type} ${msg.strike} | P&L: ₹${msg.pnl?.toFixed(2)}`, msg.ltp || 0);
+    if (msg.position_id) delete _positionRiskCache[Number(msg.position_id)];
+    _mmmSyncTradeSlLinesFromPositions();
     loadPositions();
     setTimeout(loadStats, 1000);
   } else if (at === 'KILL_SWITCH') {
@@ -3741,6 +3769,388 @@ async function resetKillSwitch() {
 }
 
 // ══════════════════════════════════════════════════════════════════
+// MMM TRADE SL (option-chart line + auto-exit risk)
+// ══════════════════════════════════════════════════════════════════
+function _gannPremiumCenter(seedPrice) {
+  const seed = Number(seedPrice);
+  if (!(seed > 0)) return 0;
+  const centerRoot = Math.floor(Math.sqrt(seed)) - 1;
+  if (centerRoot <= 0) return 0;
+  return Math.round(centerRoot * centerRoot * 100) / 100;
+}
+
+function _gannPremiumStop(centerPrice) {
+  const center = Number(centerPrice);
+  if (!(center > 0)) return 0;
+  const root = Math.sqrt(center);
+  return Math.round(Math.max(root - 2, 0) ** 2 * 100) / 100;
+}
+
+function _mmmPremiumSeedForSide(optionType) {
+  const side = String(optionType || '').toUpperCase() === 'PE' ? 'PE' : 'CE';
+  return Number(_mmmPremiumSeeds?.[side] || 0);
+}
+
+function _mmmResolveDefaultSl(optionType, entryLtp) {
+  const entry = Number(entryLtp);
+  if (!(entry > 0)) return 0;
+  // Always leave real room under entry. Gann stop is used only when it is
+  // safely wider than a minimum buffer (never a slap-distance SL).
+  const minBuffer = Math.max(5, entry * 0.12); // ≥12% or ₹5
+  const floorSl = Math.round(Math.max(0.05, entry - minBuffer) * 100) / 100;
+
+  const seed = _mmmPremiumSeedForSide(optionType) || entry;
+  const center = _gannPremiumCenter(seed) || _gannPremiumCenter(entry);
+  const gannSl = _gannPremiumStop(center);
+
+  let sl = floorSl;
+  if (gannSl > 0 && gannSl < floorSl) {
+    // Wider (lower) Gann stop is fine
+    sl = gannSl;
+  }
+  // Hard cap: never set SL in the top 5% under entry
+  sl = Math.min(sl, entry * 0.95);
+  if (!(sl > 0) || sl >= entry) {
+    sl = floorSl;
+  }
+  return Math.max(0.05, Math.round(sl * 100) / 100);
+}
+
+function _mmmResolvedOptionStrike(side) {
+  const spot = _mmmSpotPrice || 0;
+  const atmStrike = _mmmAtm || Math.round(spot / 100) * 100;
+  if (side === 'ce') return _mmmCeStrike === 'atm' ? atmStrike : Number(_mmmCeStrike);
+  return _mmmPeStrike === 'atm' ? atmStrike : Number(_mmmPeStrike);
+}
+
+function _mmmFindSlPositionForSide(side) {
+  const optType = side === 'ce' ? 'CE' : 'PE';
+  const strike = _mmmResolvedOptionStrike(side);
+  const openSide = Object.values(activePositions || {}).filter(pos =>
+    pos &&
+    pos.status === 'OPEN' &&
+    String(pos.symbol || '').toUpperCase() === String(_mmmSym || '').toUpperCase() &&
+    String(pos.option_type || '').toUpperCase() === optType
+  );
+  if (!openSide.length) return null;
+  // Prefer exact strike match; otherwise use newest open position on this side
+  // so SL edit still works when the chart is on a nearby ATM strike.
+  const exact = openSide.filter(pos => Number(pos.strike) === Number(strike));
+  const pool = exact.length ? exact : openSide;
+  pool.sort((a, b) => Number(b.id) - Number(a.id));
+  return pool[0];
+}
+
+function _mmmEffectiveRiskSl(risk) {
+  const r = risk || {};
+  const trail = Number(r.trailing_sl || 0);
+  const base = Number(r.sl || 0);
+  // Worker exits on trailing_sl when present — show that on chart/inputs
+  if (trail > 0) return trail;
+  return base > 0 ? base : 0;
+}
+
+function _mmmChartForSide(side) {
+  return side === 'ce' ? _mmmCeChart : _mmmPeChart;
+}
+
+function _mmmSeriesForSide(side) {
+  return side === 'ce' ? _mmmCeSeries : _mmmPeSeries;
+}
+
+function _mmmChartElForSide(side) {
+  return document.getElementById(side === 'ce' ? 'mmmCeChart' : 'mmmPeChart');
+}
+
+function _mmmBadgeForSide(side) {
+  return document.getElementById(side === 'ce' ? 'mmmCeSlBadge' : 'mmmPeSlBadge');
+}
+
+function _mmmSetOptChartInteraction(side, enabled) {
+  const chart = _mmmChartForSide(side);
+  if (!chart) return;
+  try {
+    chart.applyOptions({
+      handleScroll: enabled,
+      handleScale: enabled,
+    });
+  } catch (e) {}
+}
+
+function _mmmUpdateSlBadge(side, price) {
+  const el = _mmmBadgeForSide(side);
+  if (!el) return;
+  const placing = _mmmSlPlace?.side === side;
+  if (placing) {
+    el.textContent = price > 0 ? `SL ${Number(price).toFixed(2)} · click chart` : 'SL · click chart';
+    el.classList.add('is-active', 'is-placing');
+    el.title = 'Click a price on the chart to place SL · Esc to cancel';
+    return;
+  }
+  el.classList.remove('is-placing');
+  if (price > 0) {
+    el.textContent = `SL ${Number(price).toFixed(2)}`;
+    el.classList.add('is-active');
+  } else {
+    el.textContent = 'Set SL';
+    el.classList.remove('is-active');
+  }
+  el.title = 'Click here, then click a price on the chart to set SL';
+}
+
+function _mmmClearTradeSlLine(side, { keepBadge = false } = {}) {
+  const state = _mmmTradeSlLines?.[side];
+  if (state?.line && state?.series) {
+    try { state.series.removePriceLine(state.line); } catch (e) {}
+  }
+  _mmmTradeSlLines[side] = null;
+  if (!keepBadge) _mmmUpdateSlBadge(side, 0);
+}
+
+function _mmmClearAllTradeSlLines() {
+  _mmmClearTradeSlLine('ce');
+  _mmmClearTradeSlLine('pe');
+}
+
+function _mmmDrawTradeSlLine(side, price, posId, strike) {
+  const series = side === 'ce' ? _mmmCeSeries : _mmmPeSeries;
+  if (!series || !(price > 0) || !posId) return;
+  _mmmClearTradeSlLine(side, { keepBadge: true });
+  try {
+    const line = series.createPriceLine({
+      price: Number(price),
+      color: '#ef4444',
+      lineWidth: 2,
+      lineStyle: 2,
+      axisLabelVisible: true,
+      title: _mmmResolveLineTitle('SL'),
+    });
+    _mmmTradeSlLines[side] = {
+      line,
+      series,
+      posId: Number(posId),
+      strike: Number(strike),
+      price: Number(price),
+    };
+    _mmmUpdateSlBadge(side, price);
+  } catch (e) {
+    _mmmTradeSlLines[side] = null;
+    _mmmUpdateSlBadge(side, 0);
+  }
+}
+
+function _mmmSyncTradeSlLinesFromPositions() {
+  ['ce', 'pe'].forEach(side => {
+    const pos = _mmmFindSlPositionForSide(side);
+    if (!pos) {
+      _mmmClearTradeSlLine(side);
+      return;
+    }
+    const risk = _positionRiskCache[pos.id] || {};
+    const sl = _mmmEffectiveRiskSl(risk);
+    if (!(sl > 0)) {
+      _mmmUpdateSlBadge(side, 0);
+      return;
+    }
+    const existing = _mmmTradeSlLines[side];
+    if (
+      existing &&
+      existing.posId === Number(pos.id) &&
+      Number(existing.strike) === Number(pos.strike) &&
+      Math.abs(Number(existing.price) - sl) < 0.005 &&
+      existing.line
+    ) {
+      _mmmUpdateSlBadge(side, sl);
+      return;
+    }
+    _mmmDrawTradeSlLine(side, sl, pos.id, pos.strike);
+  });
+}
+
+async function _hydratePositionRiskCache() {
+  try {
+    const res = await fetch('/api/risk-status');
+    if (!res.ok) return;
+    const data = await res.json();
+    const next = {};
+    Object.entries(data.position_risks || {}).forEach(([id, risk]) => {
+      next[Number(id)] = risk || {};
+    });
+    _positionRiskCache = next;
+  } catch (e) {}
+}
+
+async function _persistPositionSl(posId, sl, target = null, quiet = false) {
+  const body = { position_id: Number(posId) };
+  if (sl != null && Number(sl) > 0) body.sl = Number(sl);
+  if (target != null && Number(target) > 0) body.target = Number(target);
+  if (body.sl == null && body.target == null) return null;
+  const res = await fetch('/api/set-position-risk', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const err = await res.json();
+      detail = err.detail || err.message || detail;
+    } catch (e) {}
+    throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+  }
+  const data = await res.json();
+  _positionRiskCache[Number(posId)] = data.risk || { sl: body.sl, target: body.target };
+  // Clear dirty flags so next refresh can show server value
+  ['pos', 'mmmPos'].forEach(prefix => {
+    const slEl = document.getElementById(_positionFieldId(prefix, 'sl', posId));
+    const tgtEl = document.getElementById(_positionFieldId(prefix, 'target', posId));
+    if (slEl && body.sl != null) {
+      slEl.value = Number(data.risk?.sl ?? body.sl).toFixed(2);
+      delete slEl.dataset.dirty;
+    }
+    if (tgtEl && body.target != null) {
+      tgtEl.value = Number(data.risk?.target ?? body.target).toFixed(2);
+      delete tgtEl.dataset.dirty;
+    }
+  });
+  if (!quiet) {
+    showOutcomeToast('RISK SET', `SL: ${data.risk?.sl || '--'} | Target: ${data.risk?.target || '--'}`, 0);
+    _playBeep(600, 0.08);
+  }
+  _mmmSyncTradeSlLinesFromPositions();
+  return data;
+}
+
+async function _attachDefaultPositionSl(posId, optionType, entryLtp, strike = null) {
+  if (!posId) return null;
+  const sl = _mmmResolveDefaultSl(optionType, entryLtp);
+  if (!(sl > 0)) return null;
+  try {
+    await _persistPositionSl(posId, sl, null, true);
+    if (strike != null && Number(strike) > 0) {
+      const side = String(optionType || '').toUpperCase() === 'PE' ? 'pe' : 'ce';
+      const current = side === 'ce' ? _mmmResolvedOptionStrike('ce') : _mmmResolvedOptionStrike('pe');
+      if (Number(current) !== Number(strike)) {
+        await mmmSelectStrike(side, String(strike));
+      }
+    }
+    _mmmSyncTradeSlLinesFromPositions();
+    showOutcomeToast('SL SET', `${String(optionType).toUpperCase()} SL ₹${sl.toFixed(2)} — click SL badge to move`, sl);
+    return sl;
+  } catch (e) {
+    console.warn('attachDefaultPositionSl fail:', e);
+    return null;
+  }
+}
+
+function _mmmCancelSlPlace(silent = false) {
+  if (!_mmmSlPlace) return;
+  const { side } = _mmmSlPlace;
+  const price = Number(_mmmTradeSlLines?.[side]?.price || 0);
+  _mmmSlPlace = null;
+  const el = _mmmChartElForSide(side);
+  el?.classList.remove('mmm-sl-placing');
+  _mmmSetOptChartInteraction(side, true);
+  _mmmUpdateSlBadge(side, price);
+  if (!silent) showOutcomeToast('SL', 'Placement cancelled', 0);
+}
+
+function _mmmStartSlPlace(side) {
+  const pos = _mmmFindSlPositionForSide(side);
+  if (!pos) {
+    showOutcomeToast('SL', 'Open a position on this strike first', 0);
+    return;
+  }
+  if (_mmmSlPlace?.side === side) {
+    _mmmCancelSlPlace();
+    return;
+  }
+  if (_mmmSlPlace) _mmmCancelSlPlace(true);
+  _mmmSlPlace = { side, posId: Number(pos.id) };
+  const el = _mmmChartElForSide(side);
+  el?.classList.add('mmm-sl-placing');
+  _mmmSetOptChartInteraction(side, false);
+  _mmmUpdateSlBadge(side, Number(_mmmTradeSlLines?.[side]?.price || 0));
+  showOutcomeToast('SET SL', 'Click the premium chart at your SL price', 0);
+}
+
+async function _mmmPlaceSlAtPrice(side, rawPrice) {
+  const place = _mmmSlPlace;
+  if (!place || place.side !== side) return;
+  const posId = place.posId;
+  const pos = activePositions[posId] || _mmmFindSlPositionForSide(side);
+  let price = Number(rawPrice);
+  if (!(price > 0) || !posId) return;
+  const entry = Number(pos?.entry_ltp || 0);
+  if (entry > 0 && price >= entry) {
+    showOutcomeToast('SL', `SL must be below entry ₹${entry.toFixed(2)}`, 0);
+    return;
+  }
+  // Match server: leave ≥1% room under entry
+  if (entry > 0) price = Math.min(price, Math.round(entry * 0.99 * 100) / 100);
+  price = Math.round(Math.max(0.05, price) * 100) / 100;
+
+  _mmmDrawTradeSlLine(side, price, posId, pos?.strike);
+  const slInput = document.getElementById(_positionFieldId('mmmPos', 'sl', posId))
+    || document.getElementById(_positionFieldId('pos', 'sl', posId));
+  if (slInput) slInput.value = price.toFixed(2);
+
+  _mmmSlPlace = null;
+  const el = _mmmChartElForSide(side);
+  el?.classList.remove('mmm-sl-placing');
+  _mmmSetOptChartInteraction(side, true);
+  _mmmUpdateSlBadge(side, price);
+
+  // Small delay so chart click doesn't immediately re-pan
+  if (_mmmSlPersistTimer) clearTimeout(_mmmSlPersistTimer);
+  _mmmSlPersistTimer = setTimeout(async () => {
+    try {
+      await _persistPositionSl(posId, price, null, false);
+    } catch (e) {
+      console.error('SL place persist fail:', e);
+      showOutcomeToast('ERROR', e?.message || 'Failed to update SL', 0);
+    }
+  }, 80);
+}
+
+function _mmmBindSlChartClick(side) {
+  const chart = _mmmChartForSide(side);
+  const series = _mmmSeriesForSide(side);
+  if (!chart || !series || chart._mmmSlClickBound) return;
+  chart._mmmSlClickBound = true;
+  chart.subscribeClick((param) => {
+    if (!_mmmSlPlace || _mmmSlPlace.side !== side) return;
+    if (!param?.point) return;
+    let price = null;
+    try { price = series.coordinateToPrice(param.point.y); } catch (e) { price = null; }
+    if (price == null || !(price > 0)) return;
+    _mmmPlaceSlAtPrice(side, price);
+  });
+}
+
+function _mmmBindTradeSlHandlers() {
+  if (!_mmmSlHandlersBound) {
+    _mmmSlHandlersBound = true;
+    ['ce', 'pe'].forEach(side => {
+      const badge = _mmmBadgeForSide(side);
+      if (!badge || badge._mmmSlClickBound) return;
+      badge._mmmSlClickBound = true;
+      badge.style.cursor = 'pointer';
+      badge.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        _mmmStartSlPlace(side);
+      });
+    });
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && _mmmSlPlace) _mmmCancelSlPlace();
+    });
+  }
+  _mmmBindSlChartClick('ce');
+  _mmmBindSlChartClick('pe');
+}
+
+// ══════════════════════════════════════════════════════════════════
 // SL/TARGET PER POSITION
 // ══════════════════════════════════════════════════════════════════
 async function setPositionRisk(posId, prefix = 'pos') {
@@ -3750,20 +4160,10 @@ async function setPositionRisk(posId, prefix = 'pos') {
   const target = tgtEl ? parseFloat(tgtEl.value) : null;
   if (!sl && !target) return;
   try {
-    const body = { position_id: posId };
-    if (sl && sl > 0) body.sl = sl;
-    if (target && target > 0) body.target = target;
-    const res = await fetch('/api/set-position-risk', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    });
-    if (!res.ok) throw new Error(res.status);
-    const data = await res.json();
-    showOutcomeToast('RISK SET', `SL: ${data.risk?.sl || '--'} | Target: ${data.risk?.target || '--'}`, 0);
-    _playBeep(600, 0.08);
+    await _persistPositionSl(posId, sl && sl > 0 ? sl : null, target && target > 0 ? target : null, false);
   } catch (e) { console.error('setRisk fail:', e); }
 }
+
 
 // ══════════════════════════════════════════════════════════════════
 // EQUITY CURVE CHART
@@ -4568,6 +4968,16 @@ let _mmmPeLines       = [];        // drawn lines on PE chart
 let _mmmSigLines      = [];        // signal price lines on index chart
 let _mmmBeLines       = [];        // breakeven price lines on index chart
 let _mmmLineLabelsVisible = false;
+let _positionRiskCache = {};       // posId → { sl, target, trailing_sl }
+let _mmmTradeSlLines = { ce: null, pe: null }; // open-trade SL lines on option charts
+let _mmmPremiumSeeds = { CE: 0, PE: 0 };       // session first-5m premium seeds
+let _mmmSlPlace = null;            // { side, posId } — click badge, then click chart
+let _mmmSlHandlersBound = false;
+let _mmmSlPersistTimer = 0;
+let _mmmObLines = [];              // order-block zone lines on index chart
+let _mmmObBlocks = [];             // last fetched OB payloads
+let _mmmObDecision = null;         // consolidated trade decision from OB+OI
+let _mmmObVisible = true;
 
 // Charts
 let _mmmChart         = null;
@@ -4588,7 +4998,6 @@ let _mmmCeStrike      = 'atm';
 let _mmmPeStrike      = 'atm';
 let _mmmAtm           = 0;
 let _mmmPollHandle    = null;
-let _mmmTradeDebugSeq = 0;
 let _mmmCeLastLiveTickMs = 0;
 let _mmmPeLastLiveTickMs = 0;
 let _mmmLastTickTime  = 0;         // throttle for MMM live chart updates
@@ -5061,6 +5470,7 @@ function _mmmEnsureChartInstances(rebuild = false) {
   if (!window.LightweightCharts) return false;
 
   if (rebuild) {
+    if (_mmmSlPlace) _mmmCancelSlPlace(true);
     _mmmDisposeChartInstance(_mmmChart);
     _mmmDisposeChartInstance(_mmmCeChart);
     _mmmDisposeChartInstance(_mmmPeChart);
@@ -5070,6 +5480,7 @@ function _mmmEnsureChartInstances(rebuild = false) {
     _mmmCandleSeries = null;
     _mmmCeSeries = null;
     _mmmPeSeries = null;
+    _mmmClearAllTradeSlLines();
   }
 
   const idxEl = document.getElementById('mmmIndexChart');
@@ -5114,6 +5525,7 @@ function _mmmEnsureChartInstances(rebuild = false) {
     });
   }
 
+  _mmmBindTradeSlHandlers();
   return !!(_mmmChart && _mmmCandleSeries && _mmmCeChart && _mmmCeSeries && _mmmPeChart && _mmmPeSeries);
 }
 
@@ -5246,6 +5658,11 @@ function _mmmRestoreState() {
     }
     _mmmSyncSymbolInputs(_mmmSym);
     _mmmLineLabelsVisible = !!state?.lineLabelsVisible;
+    try {
+      const savedOb = localStorage.getItem('mmmObVisible');
+      if (savedOb === '0') _mmmObVisible = false;
+      if (savedOb === '1') _mmmObVisible = true;
+    } catch (e) {}
 
     _mmmGridSelections = new Map();
     if (!Array.isArray(state?.gridSelections)) return;
@@ -5311,6 +5728,228 @@ function _mmmClearBreakevenLines() {
     try { series?.removePriceLine(line); } catch (e) {}
   });
   _mmmBeLines = [];
+}
+
+function _mmmClearOrderBlockLines() {
+  (_mmmObLines || []).forEach(item => {
+    const series = item?.series || _mmmCandleSeries;
+    const line = item?.line || item;
+    try { series?.removePriceLine(line); } catch (e) {}
+  });
+  _mmmObLines = [];
+}
+
+function _mmmObOiShort(oi) {
+  if (!oi || !oi.available) return 'OI --';
+  const label = String(oi.label || 'NO_OI');
+  if (label === 'PE_BUILDUP') return `PE↑ ${Number(oi.ratio || 0).toFixed(2)}x`;
+  if (label === 'CE_BUILDUP') return `CE↑ ${Number(oi.ratio || 0).toFixed(2)}x`;
+  if (label === 'PE_HEAVY') return `PE ${Number(oi.ratio || 0).toFixed(2)}x`;
+  if (label === 'CE_HEAVY') return `CE ${Number(oi.ratio || 0).toFixed(2)}x`;
+  if (label === 'FIGHT') return 'FIGHT';
+  if (label === 'BALANCED') return 'BAL';
+  return label;
+}
+
+function _mmmObDecisionActionClass(action) {
+  const a = String(action || 'WAIT').toUpperCase();
+  if (a === 'BUY_CE' || a === 'PREPARE_CE') return 'go-ce';
+  if (a === 'BUY_PE' || a === 'PREPARE_PE') return 'go-pe';
+  return 'go-wait';
+}
+
+function _mmmFocusBlocksFromDecision(blocks, decision) {
+  const rows = Array.isArray(blocks) ? blocks : [];
+  if (!rows.length) return [];
+  const inZone = rows.filter(b => b.in_zone);
+  if (inZone.length) return inZone.slice(0, 2);
+
+  const focus = [];
+  const supportPx = Number(decision?.support?.price);
+  const resistPx = Number(decision?.resistance?.price);
+  const pickNear = (px, type) => {
+    if (!(px > 0)) return null;
+    return rows
+      .filter(b => b.ob_type === type)
+      .sort((a, b) => Math.abs(((a.zone_low + a.zone_high) / 2) - px) - Math.abs(((b.zone_low + b.zone_high) / 2) - px))[0] || null;
+  };
+  const dem = pickNear(supportPx, 'bullish');
+  const sup = pickNear(resistPx, 'bearish');
+  if (dem) focus.push(dem);
+  if (sup && sup !== dem) focus.push(sup);
+  if (focus.length) return focus;
+  return rows.slice().sort((a, b) => Number(a.distance || 0) - Number(b.distance || 0)).slice(0, 2);
+}
+
+function _mmmRenderObStrip(blocks, decision = null) {
+  const strip = document.getElementById('mmmObStrip');
+  if (!strip) return;
+  const rows = Array.isArray(blocks) ? blocks : [];
+  const d = decision || _mmmObDecision || null;
+  if (!rows.length && !d) {
+    strip.innerHTML = '<div class="mmm-ob-strip-empty">No trade suggestion yet.</div>';
+    return;
+  }
+
+  const action = d?.action_label || d?.action || 'WAIT';
+  const actionCls = _mmmObDecisionActionClass(d?.action);
+  const conf = d?.confidence || 'LOW';
+  const bias = d?.bias || 'NEUTRAL';
+  const support = d?.support;
+  const resistance = d?.resistance;
+
+  const levels = [];
+  if (support) {
+    const src = support.source ? ` · ${support.source}` : '';
+    levels.push(`<div class="mmm-ob-level bullish"><span>Support</span><strong>${Number(support.price).toFixed(0)}</strong><em>${Number(support.distance).toFixed(0)} pt below${src}</em></div>`);
+  }
+  if (resistance) {
+    const src = resistance.source ? ` · ${resistance.source}` : '';
+    levels.push(`<div class="mmm-ob-level bearish"><span>Resistance</span><strong>${Number(resistance.price).toFixed(0)}</strong><em>${Number(resistance.distance).toFixed(0)} pt above${src}</em></div>`);
+  }
+
+  const plan = d?.premium_plan;
+  const strikeLbl = plan?.label || (plan ? `${Number(plan.strike || 0).toFixed(0)} ${plan.side}` : '');
+  const gannHigh = Number(plan?.gann_high || 0);
+  const upsidePts = Number(plan?.upside_pts || 0);
+  const planHtml = plan ? `
+    <div class="mmm-ob-plan">
+      <div class="mmm-ob-plan-title">${strikeLbl} scalp (+${Number(d?.target_premium_pts?.t1 || 20).toFixed(0)} / +${Number(d?.target_premium_pts?.t2 || 50).toFixed(0)} pts)${plan.expiry ? ` · ${plan.expiry}` : ''}${gannHigh > 0 ? ` · Gann high ${gannHigh.toFixed(0)}` : ''}${upsidePts > 0 ? ` · +${upsidePts.toFixed(0)} upside` : ''}</div>
+      <div class="mmm-ob-plan-row">
+        <span>Strike <b>${Number(plan.strike || 0).toFixed(0)} ${plan.side || ''}</b></span>
+        <span>Entry <b>${Number(plan.entry).toFixed(2)}</b></span>
+        <span>T1 <b>${Number(plan.t1).toFixed(2)}</b></span>
+        <span>T2 <b>${Number(plan.t2).toFixed(2)}</b></span>
+        <span>SL <b>${Number(plan.sl).toFixed(2)}</b></span>
+      </div>
+    </div>` : '';
+
+  const scalpPill = d?.scalp_label
+    ? `Scalp ${d.scalp_label}`
+    : `Scalp ${Number(d?.target_premium_pts?.t1 || 20).toFixed(0)}-${Number(d?.target_premium_pts?.t2 || 50).toFixed(0)}`;
+  const rev = d?.reversal;
+  const revPill = rev && typeof rev.score === 'number'
+    ? `<span class="mmm-ob-pill">Rev ${rev.score}/5</span>`
+    : '';
+
+  strip.innerHTML = `
+    <div class="mmm-ob-decision ${actionCls}">
+      <div class="mmm-ob-decision-top">
+        <div class="mmm-ob-action">${action}</div>
+        <div class="mmm-ob-meta-pills">
+          <span class="mmm-ob-pill">Bias ${bias}</span>
+          <span class="mmm-ob-pill">Conf ${conf}</span>
+          <span class="mmm-ob-pill">${scalpPill}</span>
+          ${revPill}
+        </div>
+      </div>
+      <div class="mmm-ob-headline">${d?.headline || 'Waiting for setup'}</div>
+      ${planHtml}
+      <div class="mmm-ob-why"><b>Why:</b> ${d?.why || '—'}</div>
+      <div class="mmm-ob-next"><b>Next:</b> ${d?.next || '—'}</div>
+      <div class="mmm-ob-avoid"><b>Avoid:</b> ${d?.avoid || '—'}</div>
+      ${levels.length ? `<div class="mmm-ob-levels">${levels.join('')}</div>` : ''}
+    </div>
+  `;
+}
+
+function _mmmDrawOrderBlocks(blocks, decision = null) {
+  _mmmClearOrderBlockLines();
+  const dec = decision || _mmmObDecision;
+  if (!_mmmObVisible || !_mmmCandleSeries) {
+    _mmmRenderObStrip(blocks, dec);
+    return;
+  }
+  const rows = _mmmFocusBlocksFromDecision(blocks, dec);
+  rows.forEach(b => {
+    const isBull = b.ob_type === 'bullish';
+    const fresh = !!b.fresh;
+    const color = isBull
+      ? (fresh ? '#22c55e' : 'rgba(34,197,94,0.55)')
+      : (fresh ? '#ef4444' : 'rgba(239,68,68,0.55)');
+    const role = isBull ? 'SUPPORT' : 'RESIST';
+    const titleHigh = _mmmResolveLineTitle(role);
+    const lineStyle = fresh ? 0 : 2;
+    const width = b.in_zone ? 2 : 1;
+    try {
+      const highLine = _mmmCandleSeries.createPriceLine({
+        price: Number(b.zone_high),
+        color,
+        lineWidth: width,
+        lineStyle,
+        axisLabelVisible: true,
+        title: titleHigh,
+      });
+      const lowLine = _mmmCandleSeries.createPriceLine({
+        price: Number(b.zone_low),
+        color,
+        lineWidth: width,
+        lineStyle,
+        axisLabelVisible: false,
+        title: '',
+      });
+      _mmmObLines.push({ series: _mmmCandleSeries, line: highLine });
+      _mmmObLines.push({ series: _mmmCandleSeries, line: lowLine });
+    } catch (e) {}
+  });
+  _mmmRenderObStrip(blocks, dec);
+}
+
+function _mmmPremiumShortChgPct(history, bars = 6) {
+  const rows = Array.isArray(history) ? history : [];
+  if (rows.length < 3) return null;
+  const slice = rows.slice(-Math.max(3, bars));
+  const first = Number(slice[0]?.close || slice[0]?.open || 0);
+  const last = Number(slice[slice.length - 1]?.close || 0);
+  if (!(first > 0) || !(last > 0)) return null;
+  return Math.round(((last - first) / first) * 1000) / 10; // 1 decimal
+}
+
+async function _mmmFetchOrderBlocks() {
+  const requestedSym = _mmmSym;
+  const requestSeq = _mmmRefreshSeq;
+  try {
+    const qs = new URLSearchParams({ symbol: requestedSym });
+    const ceShort = _mmmPremiumShortChgPct(_mmmCeHistory, 6);
+    const peShort = _mmmPremiumShortChgPct(_mmmPeHistory, 6);
+    if (ceShort != null) qs.set('ce_short_chg_pct', String(ceShort));
+    if (peShort != null) qs.set('pe_short_chg_pct', String(peShort));
+    const r = await fetch(`/api/gann/order-blocks?${qs.toString()}`);
+    if (!_mmmMatchesRequest(requestedSym, _mmmInterval, requestSeq)) return;
+    if (!r.ok) {
+      _mmmObBlocks = [];
+      _mmmObDecision = null;
+      _mmmClearOrderBlockLines();
+      _mmmRenderObStrip([]);
+      return;
+    }
+    const d = await r.json();
+    if (!_mmmMatchesRequest(requestedSym, _mmmInterval, requestSeq)) return;
+    _mmmObBlocks = Array.isArray(d.blocks) ? d.blocks : [];
+    _mmmObDecision = d.decision || null;
+    _mmmDrawOrderBlocks(_mmmObBlocks, _mmmObDecision);
+  } catch (e) {
+    if (!_mmmMatchesRequest(requestedSym, _mmmInterval, requestSeq)) return;
+    _mmmObBlocks = [];
+    _mmmObDecision = null;
+    _mmmClearOrderBlockLines();
+    _mmmRenderObStrip([]);
+  }
+}
+
+function mmmToggleOrderBlocks(forceVisible = null) {
+  _mmmObVisible = typeof forceVisible === 'boolean' ? forceVisible : !_mmmObVisible;
+  const btn = document.getElementById('mmmObToggle');
+  if (btn) {
+    btn.textContent = _mmmObVisible ? 'OB On' : 'OB Off';
+    btn.classList.toggle('is-active', _mmmObVisible);
+  }
+  if (_mmmObVisible) _mmmDrawOrderBlocks(_mmmObBlocks, _mmmObDecision);
+  else {
+    _mmmClearOrderBlockLines();
+    _mmmRenderObStrip(_mmmObBlocks, _mmmObDecision);
+  }
+  try { localStorage.setItem('mmmObVisible', _mmmObVisible ? '1' : '0'); } catch (e) {}
 }
 
 function _mmmClearChartOverlayLines() {
@@ -5386,9 +6025,15 @@ function _mmmRebuildTrackedLines(collection = []) {
 
 function _mmmRefreshLineLabelUi() {
   const btn = document.getElementById('mmmLabelToggle');
-  if (!btn) return;
-  btn.textContent = _mmmLineLabelsVisible ? 'Labels On' : 'Labels Off';
-  btn.classList.toggle('is-active', _mmmLineLabelsVisible);
+  if (btn) {
+    btn.textContent = _mmmLineLabelsVisible ? 'Labels On' : 'Labels Off';
+    btn.classList.toggle('is-active', _mmmLineLabelsVisible);
+  }
+  const obBtn = document.getElementById('mmmObToggle');
+  if (obBtn) {
+    obBtn.textContent = _mmmObVisible ? 'OB On' : 'OB Off';
+    obBtn.classList.toggle('is-active', _mmmObVisible);
+  }
 }
 
 function mmmToggleLineLabels(forceVisible = null) {
@@ -5399,7 +6044,9 @@ function mmmToggleLineLabels(forceVisible = null) {
   _mmmPeLines = _mmmRebuildTrackedLines(_mmmPeLines);
   _mmmSigLines = _mmmRebuildTrackedLines(_mmmSigLines);
   _mmmBeLines = _mmmRebuildTrackedLines(_mmmBeLines);
+  if (_mmmObVisible) _mmmDrawOrderBlocks(_mmmObBlocks, _mmmObDecision);
   _mmmRestoreGridSelections();
+  _mmmSyncTradeSlLinesFromPositions();
   _mmmPersistState();
 }
 
@@ -5620,7 +6267,6 @@ function _mmmConnectStream() {
 async function mmmRefresh(sourceOverride = null) {
   if (_isAuthPauseActive()) return;
   const refreshId = ++_mmmRefreshSeq;
-  _mmmFetchTradeDebug(refreshId);
   await _mmmUpdateSpot(sourceOverride, refreshId);
   if (!_mmmIsLatestRefresh(refreshId)) return;
   if (_mmmSpotPrice > 0) _mmmRenderSq9Grid(_mmmSpotPrice);
@@ -5637,62 +6283,14 @@ async function mmmRefresh(sourceOverride = null) {
   if (!_mmmIsLatestRefresh(refreshId)) return;
   await _mmmLoadOptionCharts();
   if (!_mmmIsLatestRefresh(refreshId)) return;
+  // Decision after premium charts so PE/CE short-term expansion is included
+  await _mmmFetchOrderBlocks();
+  if (!_mmmIsLatestRefresh(refreshId)) return;
   await _mmmPollOnce();
   if (!_mmmIsLatestRefresh(refreshId)) return;
   _mmmRestoreGridSelections();
   _mmmPersistSnapshot();
   _mmmPersistState();
-}
-
-function _mmmSetTradeStatusFallback(title, headline, detail, tone = 'pending') {
-  const card = document.getElementById('mmmTradeStatusCard');
-  const titleEl = document.getElementById('mmmTradeStatusTitle');
-  const chipEl = document.getElementById('mmmTradeStatusChip');
-  const headlineEl = document.getElementById('mmmTradeStatusHeadline');
-  const detailEl = document.getElementById('mmmTradeStatusDetail');
-  if (!card || !titleEl || !chipEl || !headlineEl || !detailEl) return;
-  card.classList.remove('tone-ready', 'tone-watch', 'tone-pending');
-  card.classList.add(`tone-${tone}`);
-  titleEl.textContent = title || 'Setup Monitor';
-  chipEl.textContent = tone === 'ready' ? 'Ready' : (tone === 'watch' ? 'Watching' : 'Waiting');
-  headlineEl.textContent = headline || 'Waiting for MMM trade context.';
-  detailEl.textContent = detail || 'The panel will show the best current setup stage for the selected symbol.';
-}
-
-function _mmmRenderTradeDebug(debugData, requestedSym) {
-  if (requestedSym !== _mmmSym) return;
-  if (!debugData || typeof debugData !== 'object') {
-    _mmmSetTradeStatusFallback('Setup Monitor', 'Trade debug unavailable', 'Could not read current MMM setup progress.', 'pending');
-    return;
-  }
-  const best = debugData.best_setup || null;
-  const status = String(debugData.status || '').toUpperCase();
-  const tone = best && best.tone ? best.tone : (status === 'READY' ? 'ready' : (status === 'NO TRADE' ? 'watch' : 'pending'));
-  const side = best && best.side ? best.side : '--';
-  const score = best && typeof best.score === 'number' ? Math.max(0, Math.min(5, best.score)) : 0;
-  const headline = best && best.headline ? `${side} setup: ${best.headline}` : (debugData.headline || 'Waiting for MMM trade context.');
-  let detail = best && best.detail ? best.detail : (debugData.detail || 'No trade context available.');
-  if (best && best.checks) detail = `${score}/5 checks aligned. ${detail}`;
-  _mmmSetTradeStatusFallback(`${requestedSym} Setup Monitor`, headline, detail, tone);
-}
-
-async function _mmmFetchTradeDebug(refreshId = _mmmRefreshSeq) {
-  const requestedSym = _mmmSym;
-  const requestSeq = ++_mmmTradeDebugSeq;
-  try {
-    const r = await fetch(`/api/gann/trade-debug?symbol=${requestedSym}`);
-    if (requestedSym !== _mmmSym || refreshId !== _mmmRefreshSeq || requestSeq !== _mmmTradeDebugSeq) return;
-    if (!r.ok) {
-      _mmmSetTradeStatusFallback(`${requestedSym} Setup Monitor`, 'Trade debug unavailable', 'The backend could not return current setup progress.', 'pending');
-      return;
-    }
-    const d = await r.json();
-    if (requestedSym !== _mmmSym || refreshId !== _mmmRefreshSeq || requestSeq !== _mmmTradeDebugSeq) return;
-    _mmmRenderTradeDebug(d, requestedSym);
-  } catch (e) {
-    if (requestedSym !== _mmmSym || refreshId !== _mmmRefreshSeq || requestSeq !== _mmmTradeDebugSeq) return;
-    _mmmSetTradeStatusFallback(`${requestedSym} Setup Monitor`, 'Trade debug unavailable', 'Could not read current MMM setup progress.', 'pending');
-  }
 }
 
 // -- Spot price resolution --
@@ -6136,6 +6734,8 @@ async function _mmmFetchBreakeven() {
     const d = await r.json();
     if (!_mmmMatchesRequest(requestedSym, requestedInterval, requestSeq)) return;
     _mmmAtm = d.atm_strike || 0;
+    _mmmPremiumSeeds.CE = Number(d.ce_ltp || 0) || 0;
+    _mmmPremiumSeeds.PE = Number(d.pe_ltp || 0) || 0;
     document.getElementById('mmmBeAtm').textContent      = d.atm_strike ?? '--';
     document.getElementById('mmmBeStraddle').textContent = d.avg_premium ? d.avg_premium.toFixed(2) : '--';
     document.getElementById('mmmBeUp').textContent       = d.upper_breakeven ? d.upper_breakeven.toFixed(2) : '--';
@@ -6339,7 +6939,9 @@ async function mmmTradeOption(optionType, action) {
         trade.securityId,
         trade.lotSize,
         qtyLots,
-        tradingMode === 'live' ? { orderType: 'LIMIT', price: quote.price, source: 'mmm' } : null
+        tradingMode === 'live'
+          ? { orderType: 'LIMIT', price: quote.price, source: 'mmm', attachDefaultSl: true }
+          : { source: 'mmm', attachDefaultSl: true }
       );
       return;
     }
@@ -6502,6 +7104,7 @@ async function _mmmLoadOptionCharts() {
   ]);
 
   if (requestedSym !== _mmmSym || requestedInterval !== _mmmInterval || requestSeq !== _mmmRefreshSeq) return;
+  _mmmSyncTradeSlLinesFromPositions();
 }
 
 // -- Premium polling --
@@ -6517,7 +7120,8 @@ async function _mmmPollOnce() {
   const requestedSym = _mmmSym;
   const requestedInterval = _mmmInterval;
   const requestSeq = _mmmRefreshSeq;
-  _mmmFetchTradeDebug(requestSeq);
+  // Keep scalp decision live with latest PE/CE expansion
+  try { _mmmFetchOrderBlocks(); } catch (e) {}
   try {
     const nowMs = Date.now();
     const ceLiveFresh = (nowMs - _mmmCeLastLiveTickMs) < _MMM_LIVE_QUOTE_FRESH_MS;

@@ -201,17 +201,46 @@ def save_adaptive_weights(weights: Dict[str, Any]) -> None:
     WEIGHTS_PATH.write_text(json.dumps(weights, indent=2), encoding="utf-8")
 
 
-def _offer_key(symbol: str, side: str, strike: float, action: str) -> str:
-    # Bucket by 15-min slot so we don't spam identical offers every refresh
+def _offer_key(symbol: str, side: str, strike: float, action: str = "") -> str:
+    """One key per symbol/side/strike per day — no re-suggest until EoD."""
     now = datetime.now(IST)
-    slot = (now.hour * 60 + now.minute) // 15
-    return f"{symbol}|{side}|{int(strike)}|{action}|{now.strftime('%Y%m%d')}|{slot}"
+    return f"{symbol}|{side}|{int(strike)}|{now.strftime('%Y%m%d')}"
+
+
+def is_strike_offered_today(symbol: str, side: str, strike: float) -> bool:
+    """True if this strike was already journaled as an actionable offer today."""
+    sym = (symbol or "").upper()
+    sd = (side or "").upper()
+    strike = float(strike or 0)
+    if not sym or sd not in ("CE", "PE") or strike <= 0:
+        return False
+    trade_date = datetime.now(IST).strftime("%Y-%m-%d")
+    try:
+        init_scalp_offer_journal()
+        with _connect() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT 1 FROM scalp_offer_journal
+                WHERE symbol = ? AND trade_date = ? AND option_side = ?
+                  AND ABS(strike - ?) < 0.5
+                  AND action IN ('BUY_CE','BUY_PE','PREPARE_CE','PREPARE_PE')
+                LIMIT 1
+                """,
+                (sym, trade_date, sd, strike),
+            )
+            return cur.fetchone() is not None
+    except Exception as e:
+        logger.debug(f"is_strike_offered_today failed: {e}")
+        return False
 
 
 def journal_scalp_offer(symbol: str, decision: Dict[str, Any], expiry: Optional[str] = None) -> Optional[int]:
     """Persist actionable scalp offers for later P&L / retrain feedback."""
     action = str((decision or {}).get("action") or "").upper()
     if action not in ("BUY_CE", "BUY_PE", "PREPARE_CE", "PREPARE_PE"):
+        return None
+    if (decision or {}).get("deduped"):
         return None
     plan = (decision or {}).get("premium_plan") or {}
     side = str(plan.get("side") or ("CE" if "CE" in action else "PE")).upper()
@@ -468,93 +497,26 @@ def resolve_scalp_contract(
     prefer_itm: bool = False,
     fallback_ltp: float = 0.0,
     symbol: str = "NIFTY",
+    exclude_strikes: Optional[list] = None,
 ) -> Dict[str, Any]:
-    """Pick strike using live OC; premium band is index-aware."""
+    """
+    Intelligent strike pick: premium must sit in the Gann center→high range
+    with enough upside toward the high Gann value. Index-aware LTP bands apply.
+    """
+    from gann.intelligent_suggestion import select_gann_range_strike
+
     side = (side or "CE").upper()
     profile = scalp_profile_for(symbol)
-    ltp_min = float(profile.get("premium_ltp_min") or 20.0)
-    ltp_max = float(profile.get("premium_ltp_max") or 150.0)
-    spot = float(spot or 0)
-    strike_round = float(strike_round or 100)
-    atm = round(spot / strike_round) * strike_round if spot > 0 else 0.0
-    if atm <= 0:
-        return {"strike": 0.0, "ltp": float(fallback_ltp or 0), "atm": 0.0, "reason": "no_spot"}
-
-    if side == "CE":
-        candidates = [atm, atm - strike_round, atm + strike_round]
-        if prefer_itm:
-            candidates = [atm - strike_round, atm, atm + strike_round]
-    else:
-        candidates = [atm, atm + strike_round, atm - strike_round]
-        if prefer_itm:
-            candidates = [atm + strike_round, atm, atm - strike_round]
-
-    parsed: Dict[float, Dict[str, Any]] = {}
-    for key, row in (oc_data or {}).items():
-        try:
-            parsed[float(key)] = row or {}
-        except Exception:
-            continue
-
-    def _leg(row: Dict[str, Any]) -> Dict[str, Any]:
-        if side == "CE":
-            return row.get("ce") or row.get("CE") or {}
-        return row.get("pe") or row.get("PE") or {}
-
-    def _ltp(leg: Dict[str, Any]) -> float:
-        for k in ("last_price", "LTP", "ltp", "close"):
-            try:
-                v = float(leg.get(k) or 0)
-                if v > 0:
-                    return v
-            except Exception:
-                continue
-        return 0.0
-
-    best = None
-    best_score = -1e18
-    for strike in candidates:
-        if strike <= 0:
-            continue
-        row = parsed.get(float(strike)) or {}
-        leg = _leg(row)
-        ltp = _ltp(leg)
-        if ltp <= 0 and abs(strike - atm) < 0.1 and fallback_ltp > 0:
-            ltp = float(fallback_ltp)
-        if ltp <= 0:
-            continue
-        oi = 0.0
-        try:
-            oi = float(leg.get("oi") or leg.get("OI") or 0)
-        except Exception:
-            oi = 0.0
-        score = oi / 1000.0
-        if ltp_min <= ltp <= ltp_max:
-            score += 50
-        elif (ltp_min * 0.75) <= ltp <= (ltp_max * 1.25):
-            score += 20
-        else:
-            score -= 30
-        if ltp >= max(10.0, float(profile.get("premium_t1") or 15) * 0.8):
-            score += 10
-        if prefer_itm and side == "CE" and strike < atm:
-            score += 8
-        if prefer_itm and side == "PE" and strike > atm:
-            score += 8
-        if abs(strike - atm) < 0.1:
-            score += 5
-        if score > best_score:
-            best_score = score
-            best = {"strike": float(strike), "ltp": round(ltp, 2), "oi": oi, "atm": float(atm)}
-
-    if best:
-        best["reason"] = "oc_scored"
-        return best
-
-    return {
-        "strike": float(atm),
-        "ltp": round(float(fallback_ltp or 0), 2),
-        "atm": float(atm),
-        "oi": 0.0,
-        "reason": "atm_fallback",
-    }
+    return select_gann_range_strike(
+        spot=float(spot or 0),
+        side=side,
+        oc_data=oc_data,
+        strike_round=float(strike_round or 100),
+        prefer_itm=bool(prefer_itm),
+        fallback_ltp=float(fallback_ltp or 0),
+        premium_t1=float(profile.get("premium_t1") or 20.0),
+        premium_t2=float(profile.get("premium_t2") or 50.0),
+        ltp_min=float(profile.get("premium_ltp_min") or 20.0),
+        ltp_max=float(profile.get("premium_ltp_max") or 150.0),
+        exclude_strikes=exclude_strikes,
+    )
