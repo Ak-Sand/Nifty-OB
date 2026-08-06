@@ -202,45 +202,21 @@ def save_adaptive_weights(weights: Dict[str, Any]) -> None:
 
 
 def _offer_key(symbol: str, side: str, strike: float, action: str = "") -> str:
-    """One key per symbol/side/strike per day — no re-suggest until EoD."""
+    """
+    Journal uniqueness only — prevents writing the same row on every 3s poll.
+    Same strike CAN be suggested again later in the day when a fresh setup forms
+    (new 15-min slot = new journal row). Never used to hide live BUY offers.
+    """
     now = datetime.now(IST)
-    return f"{symbol}|{side}|{int(strike)}|{now.strftime('%Y%m%d')}"
-
-
-def is_strike_offered_today(symbol: str, side: str, strike: float) -> bool:
-    """True if this strike was already journaled as an actionable offer today."""
-    sym = (symbol or "").upper()
-    sd = (side or "").upper()
-    strike = float(strike or 0)
-    if not sym or sd not in ("CE", "PE") or strike <= 0:
-        return False
-    trade_date = datetime.now(IST).strftime("%Y-%m-%d")
-    try:
-        init_scalp_offer_journal()
-        with _connect() as conn:
-            cur = conn.cursor()
-            cur.execute(
-                """
-                SELECT 1 FROM scalp_offer_journal
-                WHERE symbol = ? AND trade_date = ? AND option_side = ?
-                  AND ABS(strike - ?) < 0.5
-                  AND action IN ('BUY_CE','BUY_PE','PREPARE_CE','PREPARE_PE')
-                LIMIT 1
-                """,
-                (sym, trade_date, sd, strike),
-            )
-            return cur.fetchone() is not None
-    except Exception as e:
-        logger.debug(f"is_strike_offered_today failed: {e}")
-        return False
+    slot = (now.hour * 60 + now.minute) // 15
+    act = (action or "BUY").upper()
+    return f"{symbol}|{side}|{int(strike)}|{act}|{now.strftime('%Y%m%d')}|{slot}"
 
 
 def journal_scalp_offer(symbol: str, decision: Dict[str, Any], expiry: Optional[str] = None) -> Optional[int]:
     """Persist actionable scalp offers for later P&L / retrain feedback."""
     action = str((decision or {}).get("action") or "").upper()
     if action not in ("BUY_CE", "BUY_PE", "PREPARE_CE", "PREPARE_PE"):
-        return None
-    if (decision or {}).get("deduped"):
         return None
     plan = (decision or {}).get("premium_plan") or {}
     side = str(plan.get("side") or ("CE" if "CE" in action else "PE")).upper()

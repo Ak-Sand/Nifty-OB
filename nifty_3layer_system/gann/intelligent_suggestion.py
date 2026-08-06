@@ -1,8 +1,12 @@
 """
 Intelligent Trade Suggestion Engine
 ===================================
-Gann-range strike selection, upside-to-high filtering, reversal confirmation
-(S/R + Order Blocks + OI), and end-of-day strike dedupe.
+Gann-range strike selection, upside-to-high filtering, and reversal confirmation
+(S/R + Order Blocks + OI).
+
+Policy: the same strike MAY be suggested again any time a similar valid setup
+reappears inside the Gann range. We never blacklist a strike for the rest of
+the day — only journal writes are lightly rate-limited to avoid poll spam.
 """
 
 from __future__ import annotations
@@ -382,42 +386,6 @@ def score_reversal(
         "reasons": reasons,
         "summary": (", ".join(reasons[:3]) if reasons else "no reversal confluence"),
     }
-
-
-def apply_eod_strike_dedupe(
-    decision: Dict[str, Any],
-    *,
-    symbol: str,
-    already_offered: bool,
-) -> Dict[str, Any]:
-    """
-    If this strike was already suggested today, do not keep emitting BUY.
-    Downgrade to WAIT with the same plan context (updates dynamically on levels,
-    but avoids repeating the same strike continuously until EoD).
-    """
-    if not decision or not already_offered:
-        return decision
-    action = str(decision.get("action") or "").upper()
-    if action not in ("BUY_CE", "BUY_PE", "PREPARE_CE", "PREPARE_PE"):
-        return decision
-
-    plan = decision.get("premium_plan") or {}
-    strike = int(_float(plan.get("strike")))
-    side = str(plan.get("side") or ("CE" if "CE" in action else "PE")).upper()
-    out = dict(decision)
-    out["action"] = "WAIT"
-    out["action_label"] = f"WAIT · {strike} {side} DONE TODAY"
-    out["confidence"] = "LOW"
-    out["headline"] = f"{strike} {side} already suggested today — standing aside until EoD"
-    prev_why = str(decision.get("why") or "")
-    out["why"] = (
-        f"EoD strike dedupe: {strike} {side} was already offered. "
-        f"Will not re-suggest the same strike until next session. {prev_why}"
-    ).strip()
-    out["next"] = "Watch for a fresh strike that enters the Gann premium range, or wait for tomorrow."
-    out["deduped"] = True
-    out["dedupe_reason"] = "strike_already_offered_today"
-    return out
 
 
 def today_str() -> str:

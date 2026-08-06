@@ -540,19 +540,8 @@ def gann_order_blocks(
         strike_round = 100.0
 
     prefer_itm = bool(weights.get("prefer_itm"))
-    # Prefer fresh strikes — exclude strikes already suggested today (EoD dedupe)
-    ce_exclude, pe_exclude = [], []
-    try:
-        atm_guess = round(current_spot / strike_round) * strike_round if current_spot > 0 else 0
-        for i in range(-4, 5):
-            sk = atm_guess + i * strike_round
-            if sk > 0 and scalp_journal.is_strike_offered_today(sym, "CE", sk):
-                ce_exclude.append(sk)
-            if sk > 0 and scalp_journal.is_strike_offered_today(sym, "PE", sk):
-                pe_exclude.append(sk)
-    except Exception:
-        ce_exclude, pe_exclude = [], []
-
+    # Same strike may be re-selected whenever it still sits in the Gann range
+    # with upside — prior suggestions never blacklist a strike for the day.
     ce_contract = scalp_journal.resolve_scalp_contract(
         spot=current_spot,
         side="CE",
@@ -561,7 +550,6 @@ def gann_order_blocks(
         prefer_itm=prefer_itm,
         fallback_ltp=float((be_data or {}).get("ce_ltp") or 0),
         symbol=sym,
-        exclude_strikes=ce_exclude,
     )
     pe_contract = scalp_journal.resolve_scalp_contract(
         spot=current_spot,
@@ -571,7 +559,6 @@ def gann_order_blocks(
         prefer_itm=prefer_itm,
         fallback_ltp=float((be_data or {}).get("pe_ltp") or 0),
         symbol=sym,
-        exclude_strikes=pe_exclude,
     )
     ce_contract["expiry"] = expiry or ""
     pe_contract["expiry"] = expiry or ""
@@ -655,24 +642,13 @@ def gann_order_blocks(
         symbol=sym,
     )
 
-    # EoD strike dedupe: never keep BUY/PREPARE on a strike already offered today
-    try:
-        from gann.intelligent_suggestion import apply_eod_strike_dedupe
-        plan = (decision or {}).get("premium_plan") or {}
-        side = str(plan.get("side") or "").upper()
-        strike = float(plan.get("strike") or 0)
-        if side in ("CE", "PE") and strike > 0:
-            already = scalp_journal.is_strike_offered_today(sym, side, strike)
-            decision = apply_eod_strike_dedupe(decision, symbol=sym, already_offered=already)
-    except Exception:
-        pass
-
+    # Always surface the live decision — same strike is allowed again if setup is valid.
+    # Journal only rate-limits identical DB rows (15-min), never hides a trade offer.
     try:
         scalp_journal.journal_scalp_offer(sym, decision, expiry=expiry)
     except Exception:
         pass
 
-    # Attach intelligent strike metadata for UI/debug
     try:
         if isinstance(decision, dict):
             decision["intelligence"] = {
@@ -694,7 +670,7 @@ def gann_order_blocks(
                     "in_gann_range": pe_contract.get("in_gann_range"),
                     "reason": pe_contract.get("reason"),
                 },
-                "excluded_today": {"CE": ce_exclude, "PE": pe_exclude},
+                "policy": "same_strike_ok_when_setup_repeats",
             }
     except Exception:
         pass
