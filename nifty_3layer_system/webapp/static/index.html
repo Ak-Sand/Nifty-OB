@@ -4,7 +4,7 @@
  <meta charset="UTF-8" />
  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
  <title>NIFTY Scalping Engine</title>
-<link rel="stylesheet" href="/static/styles.css?v=90" />
+<link rel="stylesheet" href="/static/styles.css?v=91" />
  <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -596,17 +596,109 @@
  </div><!-- /page-history -->
 
  <!-- ═══════════════════════════════════════════
- PAGE: PERFORMANCE
+ PAGE: PERFORMANCE / TRADER JOURNAL
  ═══════════════════════════════════════════ -->
  <div class="app-page" id="page-performance">
  <div class="page-scroll">
  <div class="page-section-header">
- <div style="display:flex;align-items:center;gap:10px;">
- <h2> Trading Performance</h2>
+ <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+ <h2 id="performancePageTitle">Trader Journal</h2>
  <span class="history-chip" id="performanceModeBadge">PAPER MODE</span>
+ <span class="tj-verified-badge" id="tjVerifiedBadge" style="display:none;">Verified · Dhan</span>
+ <span class="tj-asof" id="tjAsOf"></span>
  </div>
  <button id="refreshStats" class="small-btn">Refresh</button>
  </div>
+
+ <!-- LIVE: Dhan Trader's Diary -->
+ <div id="liveJournalPanel" class="tj-panel" style="display:none;">
+ <div class="tj-hero">
+ <div class="tj-hero-main">
+ <div class="tj-hero-label">Realized P&amp;L (today)</div>
+ <div class="tj-hero-value" id="tjRealized">₹0.00</div>
+ <div class="tj-hero-sub">Closed positions · FIFO / speculation basis (Dhan)</div>
+ </div>
+ <div class="tj-hero-side">
+ <div class="tj-hero-mini">
+ <span class="tj-mini-lbl">Unrealized</span>
+ <span class="tj-mini-val" id="tjUnrealized">₹0.00</span>
+ </div>
+ <div class="tj-hero-mini">
+ <span class="tj-mini-lbl">Buy Value</span>
+ <span class="tj-mini-val" id="tjBuyValue">₹0.00</span>
+ </div>
+ <div class="tj-hero-mini">
+ <span class="tj-mini-lbl">Sell Value</span>
+ <span class="tj-mini-val" id="tjSellValue">₹0.00</span>
+ </div>
+ <div class="tj-hero-mini">
+ <span class="tj-mini-lbl">Win Rate</span>
+ <span class="tj-mini-val" id="tjWinRate">--%</span>
+ </div>
+ </div>
+ </div>
+
+ <div class="tj-metric-row">
+ <div class="tj-metric"><span class="tj-m-val" id="tjClosedCount">0</span><span class="tj-m-lbl">Closed</span></div>
+ <div class="tj-metric"><span class="tj-m-val" id="tjOpenCount">0</span><span class="tj-m-lbl">Open</span></div>
+ <div class="tj-metric win"><span class="tj-m-val" id="tjWins">0</span><span class="tj-m-lbl">Wins</span></div>
+ <div class="tj-metric danger"><span class="tj-m-val" id="tjLosses">0</span><span class="tj-m-lbl">Losses</span></div>
+ <div class="tj-metric"><span class="tj-m-val" id="tjFills">0</span><span class="tj-m-lbl">Fills</span></div>
+ <div class="tj-metric"><span class="tj-m-val" id="tjBest">₹0</span><span class="tj-m-lbl">Best</span></div>
+ <div class="tj-metric"><span class="tj-m-val" id="tjWorst">₹0</span><span class="tj-m-lbl">Worst</span></div>
+ </div>
+
+ <div class="tj-tabs" role="tablist">
+ <button type="button" class="tj-tab active" data-tj-tab="closed" onclick="tjSwitchTab('closed')">Closed Positions</button>
+ <button type="button" class="tj-tab" data-tj-tab="open" onclick="tjSwitchTab('open')">Open Positions</button>
+ <button type="button" class="tj-tab" data-tj-tab="fills" onclick="tjSwitchTab('fills')">Past Trades</button>
+ <button type="button" class="tj-tab" data-tj-tab="orders" onclick="tjSwitchTab('orders')">Orders</button>
+ </div>
+
+ <div class="tj-tab-panel active" id="tjPanelClosed">
+ <div class="stats-trades-wrap">
+ <table class="stats-trades-table tj-table">
+ <thead>
+ <tr><th>#</th><th>Symbol</th><th>Type</th><th>Strike</th><th>Buy Qty</th><th>Buy Avg</th><th>Sell Qty</th><th>Sell Avg</th><th>P&amp;L</th></tr>
+ </thead>
+ <tbody id="tjClosedBody"><tr><td colspan="9" class="oc-empty">No closed positions today</td></tr></tbody>
+ </table>
+ </div>
+ </div>
+ <div class="tj-tab-panel" id="tjPanelOpen">
+ <div class="stats-trades-wrap">
+ <table class="stats-trades-table tj-table">
+ <thead>
+ <tr><th>#</th><th>Symbol</th><th>Type</th><th>Strike</th><th>Net Qty</th><th>Avg</th><th>LTP</th><th>Unrealized</th></tr>
+ </thead>
+ <tbody id="tjOpenBody"><tr><td colspan="8" class="oc-empty">No open positions</td></tr></tbody>
+ </table>
+ </div>
+ </div>
+ <div class="tj-tab-panel" id="tjPanelFills">
+ <div class="stats-trades-wrap">
+ <table class="stats-trades-table tj-table">
+ <thead>
+ <tr><th>#</th><th>Time</th><th>Symbol</th><th>Side</th><th>Type</th><th>Strike</th><th>Qty</th><th>Price</th><th>Value</th><th>Order</th></tr>
+ </thead>
+ <tbody id="tjFillsBody"><tr><td colspan="10" class="oc-empty">No fills yet</td></tr></tbody>
+ </table>
+ </div>
+ </div>
+ <div class="tj-tab-panel" id="tjPanelOrders">
+ <div class="stats-trades-wrap">
+ <table class="stats-trades-table tj-table">
+ <thead>
+ <tr><th>#</th><th>Time</th><th>Symbol</th><th>Side</th><th>Type</th><th>Strike</th><th>Qty</th><th>Status</th><th>Avg</th><th>Order</th></tr>
+ </thead>
+ <tbody id="tjOrdersBody"><tr><td colspan="10" class="oc-empty">No orders yet</td></tr></tbody>
+ </table>
+ </div>
+ </div>
+ </div>
+
+ <!-- PAPER: existing local stats -->
+ <div id="paperStatsPanel">
  <div class="stats-cards-row">
  <div class="stats-card-block">
  <div class="stats-block-title">Today</div>
@@ -661,7 +753,7 @@
  </table>
  </div>
  </div>
- <div class="stats-trades-section">
+ <div class="stats-trades-section" id="paperLiveJournalSection">
  <div class="stats-block-title" id="liveJournalTitle">Live Order Journal</div>
  <div class="stats-trades-wrap">
  <table class="stats-trades-table">
@@ -674,6 +766,8 @@
  </table>
  </div>
  </div>
+ </div>
+
  <div class="equity-curve-section">
  <div class="equity-curve-header">
  <h3> Equity Curve</h3>
@@ -822,6 +916,6 @@
  </div><!-- /app-body -->
 </div><!-- /app-shell -->
 
-<script src="/static/app.js?v=167"></script>
+<script src="/static/app.js?v=168"></script>
 </body>
 </html>

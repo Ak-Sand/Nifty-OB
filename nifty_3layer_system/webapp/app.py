@@ -7,7 +7,7 @@ import requests
 from contextlib import contextmanager
 from io import StringIO
 from pathlib import Path
-from typing import Dict, Optional, Set, Any
+from typing import Dict, Optional, Set, Any, List
 from datetime import datetime, timedelta, timezone
 import asyncio
 import json
@@ -2057,6 +2057,196 @@ def _sync_live_positions_with_broker(force: bool = True) -> Dict[str, Any]:
         "imported": imported,
         "broker_open": len(_broker_open_security_ids(broker_positions)),
         "broker_rows": len(broker_positions),
+    }
+
+
+def _build_live_trader_journal(force: bool = True) -> Dict[str, Any]:
+    """
+    Dhan-style Trader's Diary / Journal snapshot for the Performance page.
+    Source of truth = Dhan positions + trade book (+ orders), after local sync.
+    """
+    if dhan_order_client is None:
+        return {"success": False, "error": "Live trading not available", "source": "dhan"}
+
+    sync = _sync_live_positions_with_broker(force=force)
+    pos_resp = _get_live_positions_snapshot(force=False)
+    trades_resp = dhan_order_client.get_trades()
+    orders_resp = dhan_order_client.get_orders()
+
+    positions = pos_resp.get("positions", []) if pos_resp.get("success") else []
+    raw_trades = trades_resp.get("trades", []) if trades_resp.get("success") else []
+    raw_orders = orders_resp.get("orders", []) if orders_resp.get("success") else []
+
+    buy_value = 0.0
+    sell_value = 0.0
+    realized_pnl = 0.0
+    unrealized_pnl = 0.0
+    open_positions: List[Dict[str, Any]] = []
+    closed_positions: List[Dict[str, Any]] = []
+
+    for pos in positions:
+        try:
+            buy_qty = float(pos.get("buyQty", 0) or 0)
+            sell_qty = float(pos.get("sellQty", 0) or 0)
+            buy_avg = float(pos.get("buyAvg", 0) or pos.get("costPrice", 0) or 0)
+            sell_avg = float(pos.get("sellAvg", 0) or 0)
+            buy_value += buy_qty * buy_avg
+            sell_value += sell_qty * sell_avg
+        except Exception:
+            pass
+
+        open_qty = _live_position_open_qty(pos)
+        realized_value = float(pos.get("realizedProfit", 0) or 0.0)
+        realized_pnl += realized_value
+        symbol = _infer_symbol_from_live_position(pos)
+        option_type = _normalize_live_option_type(pos.get("drvOptionType") or "")
+        try:
+            strike = float(pos.get("drvStrikePrice", 0) or 0)
+        except Exception:
+            strike = 0.0
+        trading_symbol = str(pos.get("tradingSymbol", "") or "").strip()
+        sec_id = str(pos.get("securityId", "") or "").strip()
+
+        row_base = {
+            "symbol": symbol or "--",
+            "trading_symbol": trading_symbol,
+            "option_type": option_type or "--",
+            "strike": strike,
+            "security_id": sec_id,
+            "product": str(pos.get("productType", "") or pos.get("product", "") or ""),
+            "buy_qty": int(float(pos.get("buyQty", 0) or 0)),
+            "sell_qty": int(float(pos.get("sellQty", 0) or 0)),
+            "buy_avg": round(float(pos.get("buyAvg", 0) or pos.get("costPrice", 0) or 0), 2),
+            "sell_avg": round(float(pos.get("sellAvg", 0) or 0), 2),
+            "ltp": round(float(pos.get("ltp", 0) or pos.get("lastTradedPrice", 0) or 0), 2),
+            "realized_pnl": round(realized_value, 2),
+        }
+
+        if open_qty > 0 and str(pos.get("positionType", "") or "").upper() != "CLOSED":
+            u_pnl = float(pos.get("unrealizedProfit", 0) or 0.0)
+            unrealized_pnl += u_pnl
+            open_positions.append({
+                **row_base,
+                "net_qty": int(open_qty),
+                "unrealized_pnl": round(u_pnl, 2),
+                "status": "OPEN",
+            })
+        elif buy_qty > 0 or sell_qty > 0 or abs(realized_value) > 0:
+            closed_positions.append({
+                **row_base,
+                "net_qty": 0,
+                "pnl": round(realized_value, 2),
+                "status": "CLOSED",
+            })
+
+    # Past trades = individual fills from Dhan trade book
+    past_trades: List[Dict[str, Any]] = []
+    for t in raw_trades or []:
+        if not isinstance(t, dict):
+            continue
+        try:
+            qty = int(float(t.get("tradedQuantity") or t.get("quantity") or t.get("filledQty") or 0))
+        except Exception:
+            qty = 0
+        try:
+            price = float(t.get("tradedPrice") or t.get("price") or t.get("averageTradedPrice") or 0)
+        except Exception:
+            price = 0.0
+        side = str(t.get("transactionType") or t.get("txnType") or "").upper()
+        opt = _normalize_live_option_type(t.get("drvOptionType") or "")
+        try:
+            strike = float(t.get("drvStrikePrice") or 0)
+        except Exception:
+            strike = 0.0
+        past_trades.append({
+            "symbol": _infer_symbol_from_live_position(t) or str(t.get("tradingSymbol", "") or "--"),
+            "trading_symbol": str(t.get("tradingSymbol", "") or "").strip(),
+            "side": side,
+            "option_type": opt or "--",
+            "strike": strike,
+            "qty": qty,
+            "price": round(price, 2),
+            "value": round(qty * price, 2),
+            "order_id": str(t.get("orderId") or t.get("order_id") or ""),
+            "exchange_time": str(
+                t.get("exchangeTime")
+                or t.get("createTime")
+                or t.get("updateTime")
+                or t.get("exchangeOrderTime")
+                or ""
+            ),
+            "security_id": str(t.get("securityId", "") or "").strip(),
+            "product": str(t.get("productType", "") or ""),
+        })
+
+    # Newest first when times exist
+    def _time_key(row: Dict[str, Any]) -> str:
+        return str(row.get("exchange_time") or "")
+
+    past_trades.sort(key=_time_key, reverse=True)
+
+    orders: List[Dict[str, Any]] = []
+    for o in raw_orders or []:
+        if not isinstance(o, dict):
+            continue
+        status = str(o.get("orderStatus") or o.get("status") or "").upper()
+        orders.append({
+            "symbol": _infer_symbol_from_live_position(o) or str(o.get("tradingSymbol", "") or "--"),
+            "side": str(o.get("transactionType") or "").upper(),
+            "option_type": _normalize_live_option_type(o.get("drvOptionType") or "") or "--",
+            "strike": float(o.get("drvStrikePrice") or 0),
+            "qty": int(float(o.get("quantity") or 0)),
+            "traded_qty": int(float(o.get("tradedQuantity") or o.get("filledQty") or 0)),
+            "price": round(float(o.get("price") or 0), 2),
+            "avg": round(float(o.get("averageTradedPrice") or o.get("tradedPrice") or 0), 2),
+            "status": status,
+            "order_id": str(o.get("orderId") or ""),
+            "time": str(o.get("createTime") or o.get("updateTime") or o.get("exchangeTime") or ""),
+            "message": str(o.get("omsErrorDescription") or o.get("rejectedReason") or ""),
+        })
+    orders.sort(key=lambda r: str(r.get("time") or ""), reverse=True)
+
+    closed_positions.sort(key=lambda r: abs(float(r.get("pnl") or 0)), reverse=True)
+    open_positions.sort(key=lambda r: abs(float(r.get("unrealized_pnl") or 0)), reverse=True)
+
+    wins = sum(1 for r in closed_positions if float(r.get("pnl") or 0) > 0)
+    losses = sum(1 for r in closed_positions if float(r.get("pnl") or 0) <= 0)
+    closed_n = len(closed_positions)
+    win_rate = round((wins / closed_n) * 100.0, 1) if closed_n else 0.0
+    pnls = [float(r.get("pnl") or 0) for r in closed_positions]
+
+    now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
+    return {
+        "success": True,
+        "source": "dhan",
+        "verified": True,
+        "as_of": now_ist,
+        "trade_date": _today_ist_date(),
+        "sync": sync,
+        "summary": {
+            "realized_pnl": round(realized_pnl, 2),
+            "unrealized_pnl": round(unrealized_pnl, 2),
+            "buy_value": round(buy_value, 2),
+            "sell_value": round(sell_value, 2),
+            "open_count": len(open_positions),
+            "closed_count": closed_n,
+            "fills_count": len(past_trades),
+            "orders_count": len(orders),
+            "wins": wins,
+            "losses": losses,
+            "win_rate": win_rate,
+            "best_trade": round(max(pnls), 2) if pnls else 0.0,
+            "worst_trade": round(min(pnls), 2) if pnls else 0.0,
+        },
+        "open_positions": open_positions,
+        "closed_positions": closed_positions,
+        "past_trades": past_trades[:100],
+        "orders": orders[:50],
+        "errors": {
+            "positions": None if pos_resp.get("success") else pos_resp.get("error"),
+            "trades": None if trades_resp.get("success") else trades_resp.get("error"),
+            "orders": None if orders_resp.get("success") else orders_resp.get("error"),
+        },
     }
 
 
@@ -5141,6 +5331,18 @@ def sync_live_with_dhan():
     if not result.get("success"):
         raise HTTPException(status_code=502, detail=result.get("error") or "Dhan sync failed")
     return result
+
+
+@app.get("/api/live/journal")
+def get_live_trader_journal():
+    """Dhan-sourced Trader's Diary: realized/unrealized P&L, closed/open, past trades, orders."""
+    if dhan_order_client is None:
+        raise HTTPException(status_code=503, detail="Live trading not available")
+    _LIVE_POSITIONS_CACHE["ts"] = 0.0
+    payload = _build_live_trader_journal(force=True)
+    if not payload.get("success"):
+        raise HTTPException(status_code=502, detail=payload.get("error") or "Journal unavailable")
+    return payload
 
 
 @app.get("/api/live/trades")

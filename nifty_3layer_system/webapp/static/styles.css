@@ -3706,3 +3706,121 @@ button.trade-sym-btn:hover {
     flex: 1 1 110px;
   }
 }
+
+/* ── Trader Journal (Dhan-style live diary) ── */
+.tj-verified-badge {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 4px 10px;
+  border-radius: 999px;
+  color: #86efac;
+  background: rgba(34, 197, 94, 0.14);
+  border: 1px solid rgba(34, 197, 94, 0.35);
+}
+.tj-asof {
+  font-size: 11px;
+  color: var(--muted);
+}
+.tj-panel { margin-bottom: 18px; }
+.tj-hero {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 14px;
+  padding: 18px 20px;
+  border-radius: 14px;
+  border: 1px solid rgba(255,255,255,0.08);
+  background: linear-gradient(135deg, rgba(15,23,42,0.95), rgba(30,41,59,0.75));
+  margin-bottom: 12px;
+}
+.tj-hero-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.tj-hero-value {
+  font-size: 36px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+}
+.tj-hero-sub {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.tj-hero-side {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.tj-hero-mini {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(0,0,0,0.25);
+  border: 1px solid rgba(255,255,255,0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tj-mini-lbl { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.tj-mini-val { font-size: 15px; font-weight: 700; color: var(--text); }
+.tj-metric-row {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.tj-metric {
+  padding: 10px 8px;
+  border-radius: 10px;
+  background: rgba(255,255,255,0.03);
+  border: 1px solid rgba(255,255,255,0.07);
+  text-align: center;
+}
+.tj-metric.win { border-color: rgba(34,197,94,0.25); }
+.tj-metric.danger { border-color: rgba(239,68,68,0.25); }
+.tj-m-val { display: block; font-size: 15px; font-weight: 700; }
+.tj-m-lbl { display: block; font-size: 10px; color: var(--muted); margin-top: 2px; text-transform: uppercase; }
+.tj-tabs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 4px;
+  border-radius: 12px;
+  background: rgba(255,255,255,0.03);
+  border: 1px solid rgba(255,255,255,0.06);
+}
+.tj-tab {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+  padding: 8px 14px;
+  border-radius: 9px;
+  cursor: pointer;
+}
+.tj-tab.active {
+  color: #fff;
+  background: rgba(99,102,241,0.28);
+  border-color: rgba(99,102,241,0.45);
+}
+.tj-tab-panel { display: none; margin-bottom: 16px; }
+.tj-tab-panel.active { display: block; }
+.tj-table td.side-buy { color: #86efac; font-weight: 700; }
+.tj-table td.side-sell { color: #fca5a5; font-weight: 700; }
+.tj-table .status-traded { color: #86efac; }
+.tj-table .status-rejected,
+.tj-table .status-cancelled { color: #fca5a5; }
+.tj-table .status-pending,
+.tj-table .status-transit { color: #fbbf24; }
+@media (max-width: 980px) {
+  .tj-hero { grid-template-columns: 1fr; }
+  .tj-metric-row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}

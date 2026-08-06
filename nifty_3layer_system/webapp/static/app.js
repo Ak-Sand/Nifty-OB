@@ -1885,9 +1885,17 @@ function _updatePerformanceModeUI(mode) {
   const badge = document.getElementById('performanceModeBadge');
   const recentTitle = document.getElementById('recentTradesTitle');
   const journalTitle = document.getElementById('liveJournalTitle');
+  const title = document.getElementById('performancePageTitle');
+  const livePanel = document.getElementById('liveJournalPanel');
+  const paperPanel = document.getElementById('paperStatsPanel');
+  const verified = document.getElementById('tjVerifiedBadge');
   if (badge) badge.textContent = `${modeLabel} MODE`;
   if (recentTitle) recentTitle.textContent = `Recent ${mode === 'live' ? 'Live' : 'Paper'} Trades`;
   if (journalTitle) journalTitle.textContent = 'Live Order Journal';
+  if (title) title.textContent = mode === 'live' ? "Trader Journal" : 'Trading Performance';
+  if (livePanel) livePanel.style.display = mode === 'live' ? 'block' : 'none';
+  if (paperPanel) paperPanel.style.display = mode === 'live' ? 'none' : 'block';
+  if (verified) verified.style.display = mode === 'live' ? 'inline-flex' : 'none';
 }
 
 function _refreshModeAwareViews() {
@@ -1895,16 +1903,167 @@ function _refreshModeAwareViews() {
   loadStats();
   loadEquityCurve();
   loadLiveTradeJournal();
+  if (_currentTradeMode() === 'live') loadLiveTraderJournal();
+}
+
+function _tjMoney(v, signed = true) {
+  const n = Number(v || 0);
+  const abs = `₹${Math.abs(n).toFixed(2)}`;
+  if (!signed) return abs;
+  return `${n >= 0 ? '+' : '-'}${abs}`;
+}
+
+function _tjColor(n) {
+  n = Number(n || 0);
+  return n > 0 ? 'var(--green)' : (n < 0 ? 'var(--red)' : 'var(--text)');
+}
+
+function _tjTimeShort(raw) {
+  if (!raw) return '--';
+  const s = String(raw);
+  if (s.includes(' ')) return s.split(' ')[1]?.substring(0, 8) || s;
+  if (s.includes('T')) return s.split('T')[1]?.substring(0, 8) || s;
+  return s.substring(0, 8);
+}
+
+let _tjActiveTab = 'closed';
+function tjSwitchTab(name) {
+  _tjActiveTab = name || 'closed';
+  document.querySelectorAll('.tj-tab').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.tjTab === _tjActiveTab);
+  });
+  ['closed', 'open', 'fills', 'orders'].forEach(key => {
+    const panel = document.getElementById(`tjPanel${key.charAt(0).toUpperCase()}${key.slice(1)}`);
+    if (panel) panel.classList.toggle('active', key === _tjActiveTab);
+  });
+}
+
+async function loadLiveTraderJournal() {
+  if (_isAuthPauseActive()) return;
+  if (_currentTradeMode() !== 'live') return;
+  try {
+    const res = await fetch('/api/live/journal');
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!data.success) return;
+    _updatePerformanceModeUI('live');
+    const s = data.summary || {};
+    const _s = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+    const _c = (id, val, color) => { const el = document.getElementById(id); if (el) { el.textContent = val; el.style.color = color; } };
+
+    _c('tjRealized', _tjMoney(s.realized_pnl), _tjColor(s.realized_pnl));
+    _c('tjUnrealized', _tjMoney(s.unrealized_pnl), _tjColor(s.unrealized_pnl));
+    _s('tjBuyValue', _tjMoney(s.buy_value, false));
+    _s('tjSellValue', _tjMoney(s.sell_value, false));
+    _s('tjWinRate', `${Number(s.win_rate || 0).toFixed(1)}%`);
+    _s('tjClosedCount', s.closed_count || 0);
+    _s('tjOpenCount', s.open_count || 0);
+    _s('tjWins', s.wins || 0);
+    _s('tjLosses', s.losses || 0);
+    _s('tjFills', s.fills_count || 0);
+    _c('tjBest', _tjMoney(s.best_trade), _tjColor(s.best_trade));
+    _c('tjWorst', _tjMoney(s.worst_trade), _tjColor(s.worst_trade));
+    const asof = document.getElementById('tjAsOf');
+    if (asof) asof.textContent = data.as_of ? `Synced ${data.as_of}` : '';
+
+    const closedBody = document.getElementById('tjClosedBody');
+    const closed = data.closed_positions || [];
+    if (closedBody) {
+      closedBody.innerHTML = closed.length ? closed.map((r, i) => {
+        const pnl = Number(r.pnl || r.realized_pnl || 0);
+        return `<tr>
+          <td>${i + 1}</td>
+          <td>${r.symbol || '--'}</td>
+          <td>${r.option_type || '--'}</td>
+          <td>${r.strike || '--'}</td>
+          <td>${r.buy_qty || 0}</td>
+          <td>${Number(r.buy_avg || 0).toFixed(2)}</td>
+          <td>${r.sell_qty || 0}</td>
+          <td>${Number(r.sell_avg || 0).toFixed(2)}</td>
+          <td class="${pnl >= 0 ? 'pnl-pos' : 'pnl-neg'}">${_tjMoney(pnl)}</td>
+        </tr>`;
+      }).join('') : '<tr><td colspan="9" class="oc-empty">No closed positions on Dhan today</td></tr>';
+    }
+
+    const openBody = document.getElementById('tjOpenBody');
+    const opens = data.open_positions || [];
+    if (openBody) {
+      openBody.innerHTML = opens.length ? opens.map((r, i) => {
+        const upnl = Number(r.unrealized_pnl || 0);
+        return `<tr>
+          <td>${i + 1}</td>
+          <td>${r.symbol || '--'}</td>
+          <td>${r.option_type || '--'}</td>
+          <td>${r.strike || '--'}</td>
+          <td>${r.net_qty || 0}</td>
+          <td>${Number(r.buy_avg || 0).toFixed(2)}</td>
+          <td>${Number(r.ltp || 0).toFixed(2)}</td>
+          <td class="${upnl >= 0 ? 'pnl-pos' : 'pnl-neg'}">${_tjMoney(upnl)}</td>
+        </tr>`;
+      }).join('') : '<tr><td colspan="8" class="oc-empty">No open positions on Dhan</td></tr>';
+    }
+
+    const fillsBody = document.getElementById('tjFillsBody');
+    const fills = data.past_trades || [];
+    if (fillsBody) {
+      fillsBody.innerHTML = fills.length ? fills.map((r, i) => {
+        const side = String(r.side || '').toUpperCase();
+        return `<tr>
+          <td>${i + 1}</td>
+          <td>${_tjTimeShort(r.exchange_time)}</td>
+          <td>${r.symbol || '--'}</td>
+          <td class="${side === 'BUY' ? 'side-buy' : 'side-sell'}">${side || '--'}</td>
+          <td>${r.option_type || '--'}</td>
+          <td>${r.strike || '--'}</td>
+          <td>${r.qty || 0}</td>
+          <td>${Number(r.price || 0).toFixed(2)}</td>
+          <td>₹${Number(r.value || 0).toFixed(2)}</td>
+          <td title="${r.order_id || ''}">${String(r.order_id || '--').slice(-8)}</td>
+        </tr>`;
+      }).join('') : '<tr><td colspan="10" class="oc-empty">No past trades in Dhan trade book</td></tr>';
+    }
+
+    const ordersBody = document.getElementById('tjOrdersBody');
+    const orders = data.orders || [];
+    if (ordersBody) {
+      ordersBody.innerHTML = orders.length ? orders.map((r, i) => {
+        const st = String(r.status || '--').toUpperCase();
+        const stClass = st.includes('TRADE') ? 'status-traded'
+          : (st.includes('REJECT') || st.includes('CANCEL') ? 'status-rejected' : 'status-pending');
+        return `<tr>
+          <td>${i + 1}</td>
+          <td>${_tjTimeShort(r.time)}</td>
+          <td>${r.symbol || '--'}</td>
+          <td class="${String(r.side).toUpperCase() === 'BUY' ? 'side-buy' : 'side-sell'}">${r.side || '--'}</td>
+          <td>${r.option_type || '--'}</td>
+          <td>${r.strike || '--'}</td>
+          <td>${r.traded_qty || r.qty || 0}</td>
+          <td class="${stClass}">${st}</td>
+          <td>${Number(r.avg || 0).toFixed(2)}</td>
+          <td title="${r.order_id || ''}">${String(r.order_id || '--').slice(-8)}</td>
+        </tr>`;
+      }).join('') : '<tr><td colspan="10" class="oc-empty">No orders from Dhan</td></tr>';
+    }
+    tjSwitchTab(_tjActiveTab);
+  } catch (e) {
+    if (!_isAuthPauseActive()) console.error('Live trader journal fail:', e);
+  }
 }
 
 async function loadStats() {
   if (_isAuthPauseActive()) return;
+  const mode = _currentTradeMode();
+  _updatePerformanceModeUI(mode);
+  if (mode === 'live') {
+    await loadLiveTraderJournal();
+    return;
+  }
   try {
-    const res = await fetch(`/api/stats?mode=${encodeURIComponent(_currentTradeMode())}`);
+    const res = await fetch(`/api/stats?mode=${encodeURIComponent(mode)}`);
     if (!res.ok) return;
     const data = await res.json();
     if (data.error) return;
-    _updatePerformanceModeUI(data.mode || _currentTradeMode());
+    _updatePerformanceModeUI(data.mode || mode);
     const t = data.today || {};
     const o = data.overall || {};
     const p = data.performance || {};
@@ -2210,7 +2369,10 @@ waitForLibrary(async () => {
 });
 
 // Periodic stats refresh (30s for structural changes; unrealized P&L is live-pushed from WS)
-setInterval(loadStats, 30 * 1000);
+setInterval(() => {
+  if (_currentTradeMode() === 'live' && _activePage === 'performance') loadLiveTraderJournal();
+  else loadStats();
+}, 15 * 1000);
 
 // ══════════════════════════════════════════════════════════════════
 // OPTION CHAIN TAB
@@ -2776,6 +2938,11 @@ function activatePage(pageName, skipStorage = false) {
   if (pageName === 'news') loadNews();
   if (pageName === 'patterns') fetchPatterns(activeSymbol, true);
   if (pageName === 'history') loadHistory(activeSymbol);
+  if (pageName === 'performance') {
+    if (_currentTradeMode() === 'live') loadLiveTraderJournal();
+    else { loadStats(); loadLiveTradeJournal(); }
+    loadEquityCurve();
+  }
 }
 
 function switchMLTab(tabName) {
@@ -4256,10 +4423,12 @@ document.getElementById('setDailyLimitBtn')?.addEventListener('click', async () 
 document.getElementById('refreshStats')?.addEventListener('click', async () => {
   if (_currentTradeMode() === 'live') {
     try { await fetch('/api/live/sync', { method: 'POST' }); } catch (e) {}
+    await loadLiveTraderJournal();
+  } else {
+    loadStats();
+    loadLiveTradeJournal();
   }
-  loadStats();
   loadEquityCurve();
-  loadLiveTradeJournal();
   loadPositions();
 });
 
