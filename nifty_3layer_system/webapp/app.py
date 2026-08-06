@@ -830,11 +830,24 @@ async def _auto_sl_target_worker():
     - If LTP >= Target → auto-exit (Target hit)
     - Trailing SL: as price moves in favor, SL ratchets up by trail %
     - Time-based exit: auto-close if position held > _TIME_EXIT_MINUTES with flat P&L
-    Also checks daily loss limit (kill switch)."""
+    Also checks daily loss limit (kill switch).
+    Every 5s: reconcile live positions with Dhan (close ghosts + clear SL)."""
     ist = IST
+    reconcile_tick = 0
 
     while True:
         await asyncio.sleep(1)
+        reconcile_tick += 1
+
+        # Keep local live book + SL map in sync with Dhan even when UI is closed
+        if dhan_order_client is not None and reconcile_tick % 5 == 0:
+            try:
+                sync_result = await asyncio.to_thread(_sync_live_positions_with_broker, False)
+                if sync_result.get("closed"):
+                    logger.info(f"Dhan sync closed {sync_result['closed']} ghost position(s)")
+            except Exception as sync_err:
+                logger.debug(f"Dhan position sync skipped: {sync_err}")
+
         if not OPTION_LTP_CACHE:
             continue
 
@@ -1146,32 +1159,25 @@ async def _activate_kill_switch(reason: str, context: Optional[Dict[str, Any]] =
 
 def _get_live_loss_snapshot() -> Dict[str, Any]:
     today_ist = _today_ist_date()
+    # Always sync first so ghost OPEN + SL cannot inflate unrealized / trigger exits
+    try:
+        _sync_live_positions_with_broker(force=False)
+    except Exception as e:
+        logger.debug(f"live loss snapshot sync skipped: {e}")
+
     broker_snapshot = _get_live_broker_pnl_snapshot(force=False)
     broker_positions = broker_snapshot.get("positions", []) if broker_snapshot.get("success") else []
-    broker_open_symbols = {
-        _infer_symbol_from_live_position(pos)
-        for pos in broker_positions
-        if _live_position_open_qty(pos) > 0 and str(pos.get("positionType", "") or "").upper() != "CLOSED"
-    }
-    broker_open_sec_ids = {
-        str(pos.get("securityId", "") or "").strip()
-        for pos in broker_positions
-        if str(pos.get("securityId", "") or "").strip()
-        and _live_position_open_qty(pos) > 0
-        and str(pos.get("positionType", "") or "").upper() != "CLOSED"
-    }
+    broker_open_sec_ids = _broker_open_security_ids(broker_positions)
 
-    with get_db(commit=True) as conn:
-        if broker_snapshot.get("success") and broker_open_symbols:
-            for symbol in broker_open_symbols:
-                _reconcile_live_positions_for_symbol(conn, symbol, broker_positions)
-
+    with get_db() as conn:
         cur = conn.cursor()
         cur.execute(
             """
             SELECT COALESCE(SUM(pnl), 0) AS total_pnl
             FROM option_positions
-            WHERE status = 'CLOSED' AND trade_mode = 'live' AND outcome = 'LIVE_EXIT' AND exit_time IS NOT NULL AND date(exit_time) = ?
+            WHERE status = 'CLOSED' AND trade_mode = 'live'
+              AND outcome IN ('LIVE_EXIT','BROKER_EXIT','SL_HIT','TARGET_HIT','TIME_EXIT')
+              AND exit_time IS NOT NULL AND date(exit_time) = ?
             """,
             (today_ist,),
         )
@@ -1185,7 +1191,7 @@ def _get_live_loss_snapshot() -> Dict[str, Any]:
         )
         open_rows = [dict(r) for r in cur.fetchall()]
 
-    if broker_open_sec_ids:
+    if broker_snapshot.get("success"):
         open_rows = [
             row for row in open_rows
             if not str(row.get("security_id", "") or "").strip()
@@ -1899,6 +1905,161 @@ def _reconcile_live_positions_for_symbol(conn: sqlite3.Connection, symbol: str, 
     return inserted
 
 
+def _broker_open_security_ids(broker_positions: list) -> Set[str]:
+    """Security IDs that still have open quantity on Dhan."""
+    open_ids: Set[str] = set()
+    for pos in broker_positions or []:
+        sec_id = str(pos.get("securityId", "") or "").strip()
+        if not sec_id:
+            continue
+        if str(pos.get("positionType", "") or "").upper() == "CLOSED":
+            continue
+        if _live_position_open_qty(pos) > 0:
+            open_ids.add(sec_id)
+    return open_ids
+
+
+def _broker_positions_by_security(broker_positions: list) -> Dict[str, Dict[str, Any]]:
+    by_sec: Dict[str, Dict[str, Any]] = {}
+    for pos in broker_positions or []:
+        sec_id = str(pos.get("securityId", "") or "").strip()
+        if sec_id:
+            by_sec[sec_id] = pos
+    return by_sec
+
+
+def _close_live_positions_absent_from_broker(conn: sqlite3.Connection, broker_positions: list) -> int:
+    """
+    When a live position is gone from Dhan (manual exit on app/web), close the
+    local OPEN row and clear its SL/target so the auto-exit worker cannot fire.
+    """
+    open_sec_ids = _broker_open_security_ids(broker_positions)
+    by_sec = _broker_positions_by_security(broker_positions)
+    now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT id, symbol, option_type, strike, security_id, entry_ltp, current_ltp, lot_size, num_lots
+        FROM option_positions
+        WHERE status = 'OPEN' AND trade_mode = 'live'
+        """
+    )
+    rows = [dict(r) for r in cur.fetchall()]
+    closed = 0
+    risk_changed = False
+
+    for row in rows:
+        sec_id = str(row.get("security_id") or "").strip()
+        if not sec_id:
+            continue
+        # Still open on broker → leave alone
+        if sec_id in open_sec_ids:
+            continue
+
+        broker_pos = by_sec.get(sec_id) or {}
+        entry = float(row.get("entry_ltp") or 0.0)
+        lot = int(row.get("lot_size") or 0) or 1
+        try:
+            exit_ltp = float(
+                broker_pos.get("sellAvg")
+                or broker_pos.get("costPrice")
+                or row.get("current_ltp")
+                or OPTION_LTP_CACHE.get(sec_id)
+                or entry
+                or 0.0
+            )
+        except Exception:
+            exit_ltp = entry
+        try:
+            if "realizedProfit" in broker_pos and broker_pos.get("realizedProfit") is not None:
+                pnl = float(broker_pos.get("realizedProfit") or 0.0)
+            else:
+                pnl = (exit_ltp - entry) * lot
+        except Exception:
+            pnl = (exit_ltp - entry) * lot
+
+        pos_id = int(row["id"])
+        cur.execute(
+            """
+            UPDATE option_positions
+            SET status = 'CLOSED', outcome = 'BROKER_EXIT',
+                exit_ltp = ?, exit_time = ?, pnl = ?, current_ltp = ?
+            WHERE id = ? AND status = 'OPEN'
+            """,
+            (round(exit_ltp, 2), now_ist, round(pnl, 2), round(exit_ltp, 2), pos_id),
+        )
+        if cur.rowcount:
+            closed += 1
+            if _POSITION_RISK.pop(pos_id, None) is not None:
+                risk_changed = True
+            logger.warning(
+                f"Broker sync CLOSE: ID:{pos_id} {row.get('symbol')} {row.get('option_type')} "
+                f"{row.get('strike')} | exit={exit_ltp} pnl={pnl:.2f} | SL cleared"
+            )
+
+    if risk_changed:
+        _save_position_risk_state()
+    return closed
+
+
+def _sync_live_positions_with_broker(force: bool = True) -> Dict[str, Any]:
+    """
+    Full live sync: import opens from Dhan, close local ghosts, clear orphan SL.
+    Safe to call from API routes and the background worker.
+    """
+    if dhan_order_client is None:
+        return {"success": False, "closed": 0, "imported": 0, "error": "Live trading not available"}
+
+    live_resp = _get_live_positions_snapshot(force=force)
+    if not live_resp.get("success"):
+        return {
+            "success": False,
+            "closed": 0,
+            "imported": 0,
+            "error": live_resp.get("error") or "Failed to fetch Dhan positions",
+        }
+
+    broker_positions = live_resp.get("positions", []) or []
+    closed = imported = 0
+    symbols: Set[str] = set()
+    for pos in broker_positions:
+        if _live_position_open_qty(pos) > 0 and str(pos.get("positionType", "") or "").upper() != "CLOSED":
+            sym = _infer_symbol_from_live_position(pos)
+            if sym:
+                symbols.add(sym)
+    if not symbols:
+        symbols = {"NIFTY", "SENSEX", "BANKNIFTY"}
+
+    with get_db(commit=True) as conn:
+        closed = _close_live_positions_absent_from_broker(conn, broker_positions)
+        for sym in symbols:
+            imported += _reconcile_live_positions_for_symbol(conn, sym, broker_positions)
+
+    # Drop any risk rows whose position is no longer OPEN
+    try:
+        open_ids = set()
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT id FROM option_positions WHERE status = 'OPEN'")
+            open_ids = {int(r[0]) for r in cur.fetchall()}
+        orphan_risk = [pid for pid in list(_POSITION_RISK.keys()) if pid not in open_ids]
+        for pid in orphan_risk:
+            _POSITION_RISK.pop(pid, None)
+        if orphan_risk:
+            _save_position_risk_state()
+            logger.info(f"Cleared orphan SL risk entries: {orphan_risk}")
+    except Exception as e:
+        logger.debug(f"orphan risk prune skipped: {e}")
+
+    return {
+        "success": True,
+        "closed": closed,
+        "imported": imported,
+        "broker_open": len(_broker_open_security_ids(broker_positions)),
+        "broker_rows": len(broker_positions),
+    }
+
+
 # ── Expiry Day Detection ──
 def _detect_expiry_day(symbol: str = "NIFTY") -> Dict:
     """
@@ -2573,6 +2734,11 @@ def reset_kill_switch():
 def equity_curve(mode: Optional[str] = Query(None)):
     """Return daily P&L series for equity curve chart."""
     trade_mode = _requested_trade_mode(mode)
+    if trade_mode == "live" and dhan_order_client is not None:
+        try:
+            _sync_live_positions_with_broker(force=False)
+        except Exception:
+            pass
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     cur = conn.cursor()
@@ -2872,7 +3038,11 @@ def stats(mode: Optional[str] = Query(None)):
         conn = sqlite3.connect(DB_PATH)
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
-        closed_condition = "AND outcome = 'LIVE_EXIT'" if trade_mode == "live" else ""
+        closed_condition = (
+            "AND outcome IN ('LIVE_EXIT','BROKER_EXIT','SL_HIT','TARGET_HIT','TIME_EXIT','MANUAL_EXIT')"
+            if trade_mode == "live"
+            else ""
+        )
 
         # ── Today's closed trades ──
         cur.execute(f"""
@@ -3001,6 +3171,10 @@ def stats(mode: Optional[str] = Query(None)):
         conn.close()
 
         if trade_mode == "live":
+            try:
+                _sync_live_positions_with_broker(force=False)
+            except Exception:
+                pass
             broker_snapshot = _get_live_broker_pnl_snapshot(force=False)
             if broker_snapshot.get("success"):
                 broker_recent = broker_snapshot.get("closed_positions") or []
@@ -3020,7 +3194,9 @@ def stats(mode: Optional[str] = Query(None)):
                     "open_count": int(broker_snapshot.get("open_count") or 0),
                     "open_pnl": float(broker_snapshot.get("unrealized_pnl") or 0.0),
                 }
-                recent = broker_recent[:20]
+                # Prefer broker closed book for "today recent"; keep local for continuity
+                if broker_recent:
+                    recent = broker_recent[:20]
 
         today_total_closed = today["total"] or 0
 
@@ -4265,26 +4441,19 @@ def active_positions(symbol: str = Query("NIFTY"), mode: Optional[str] = Query(N
     rows = _fetch_open_rows()
 
     if trade_mode == "live" and dhan_order_client is not None:
-        live_resp = _get_live_positions_snapshot(force=not rows)
-        if live_resp.get("success"):
-            broker_positions = live_resp.get("positions", []) or []
-            broker_open_sec_ids = {
-                str(pos.get("securityId", "") or "").strip()
-                for pos in broker_positions
-                if str(pos.get("securityId", "") or "").strip()
-                and _live_position_open_qty(pos) > 0
-                and str(pos.get("positionType", "") or "").upper() != "CLOSED"
-            }
-            if broker_open_sec_ids:
-                with get_db(commit=True) as conn:
-                    inserted = _reconcile_live_positions_for_symbol(conn, symbol.upper(), broker_positions)
-                if inserted:
-                    rows = _fetch_open_rows()
-            rows = [
-                row for row in rows
-                if not str(row.get("security_id", "") or "").strip()
-                or str(row.get("security_id", "") or "").strip() in broker_open_sec_ids
-            ]
+        try:
+            _sync_live_positions_with_broker(force=True)
+            rows = _fetch_open_rows()
+            live_resp = _get_live_positions_snapshot(force=False)
+            if live_resp.get("success"):
+                broker_open_sec_ids = _broker_open_security_ids(live_resp.get("positions", []) or [])
+                rows = [
+                    row for row in rows
+                    if not str(row.get("security_id", "") or "").strip()
+                    or str(row.get("security_id", "") or "").strip() in broker_open_sec_ids
+                ]
+        except Exception as e:
+            logger.debug(f"active_positions sync skipped: {e}")
 
     # Update current_ltp and pnl (lot-based) for each position
     for row in rows:
@@ -4950,10 +5119,28 @@ def cancel_live_order(req: CancelOrderReq):
 
 @app.get("/api/live/positions")
 def get_live_positions():
-    """Fetch live positions from Dhan account."""
+    """Fetch live positions from Dhan account and sync local OPEN/SL state."""
     if dhan_order_client is None:
         raise HTTPException(status_code=503, detail="Live trading not available")
-    return _get_live_positions_snapshot(force=True)
+    sync = _sync_live_positions_with_broker(force=True)
+    snapshot = _get_live_positions_snapshot(force=False)
+    return {
+        **snapshot,
+        "sync": sync,
+    }
+
+
+@app.post("/api/live/sync")
+def sync_live_with_dhan():
+    """Force full reconcile: import Dhan opens, close local ghosts, clear orphan SL."""
+    if dhan_order_client is None:
+        raise HTTPException(status_code=503, detail="Live trading not available")
+    # Bust cache so we read fresh broker book
+    _LIVE_POSITIONS_CACHE["ts"] = 0.0
+    result = _sync_live_positions_with_broker(force=True)
+    if not result.get("success"):
+        raise HTTPException(status_code=502, detail=result.get("error") or "Dhan sync failed")
+    return result
 
 
 @app.get("/api/live/trades")

@@ -4252,8 +4252,16 @@ document.getElementById('setDailyLimitBtn')?.addEventListener('click', async () 
   } catch (e) { console.error('Set daily limit fail:', e); }
 });
 
-// Reload equity curve on stats refresh
-document.getElementById('refreshStats')?.addEventListener('click', () => { loadStats(); loadEquityCurve(); loadLiveTradeJournal(); });
+// Reload equity curve on stats refresh — force Dhan sync first in live mode
+document.getElementById('refreshStats')?.addEventListener('click', async () => {
+  if (_currentTradeMode() === 'live') {
+    try { await fetch('/api/live/sync', { method: 'POST' }); } catch (e) {}
+  }
+  loadStats();
+  loadEquityCurve();
+  loadLiveTradeJournal();
+  loadPositions();
+});
 
 // ══════════════════════════════════════════════════════════════
 // BACKTESTING ENGINE
