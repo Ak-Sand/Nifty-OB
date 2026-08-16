@@ -1,40 +1,20 @@
 #!/usr/bin/env bash
-# Create GitHub Environments (dev / prod) and optional branch protection.
-# Requires: gh auth login
+# Create GitHub Environments (dev / prod).
+# Requires network auth to GitHub (gh auth login, or git HTTPS credentials).
 set -euo pipefail
 
 REPO="${1:-Ak-Sand/Nifty-OB}"
 
-echo "Creating environments on ${REPO}..."
-gh api --method PUT "repos/${REPO}/environments/dev" --input - <<'EOF'
-{
-  "wait_timer": 0,
-  "prevent_self_review": false,
-  "reviewers": [],
-  "deployment_branch_policy": {
-    "protected_branches": false,
-    "custom_branch_policies": true
-  }
-}
-EOF
-
-gh api --method PUT "repos/${REPO}/environments/prod" --input - <<'EOF'
-{
-  "wait_timer": 0,
-  "prevent_self_review": false,
-  "reviewers": [],
-  "deployment_branch_policy": {
-    "protected_branches": true,
-    "custom_branch_policies": false
-  }
-}
-EOF
-
-echo "Ensuring remote branches exist..."
-git fetch origin 2>/dev/null || true
-if ! git show-ref --verify --quiet refs/remotes/origin/dev; then
-  echo "Push current HEAD to origin/dev if missing (run from a commit you trust)."
+if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+  echo "Creating environments on ${REPO} via gh..."
+  gh api --method PUT "repos/${REPO}/environments/dev" --input - <<<'{}'
+  gh api --method PUT "repos/${REPO}/environments/prod" --input - <<<'{}'
+else
+  echo "gh not authenticated. Create environments in the UI:"
+  echo "  https://github.com/${REPO}/settings/environments"
+  exit 1
 fi
 
-echo "Done. In GitHub UI: Settings → Environments → prod → add required reviewers."
-echo "Optional: Settings → Branches → protect master and dev (require CI status checks)."
+echo "Created: dev, prod"
+echo "Next: GitHub → Settings → Environments → prod → Required reviewers (add yourself)."
+echo "Note: branch protection on private repos needs GitHub Pro; use PR discipline instead."

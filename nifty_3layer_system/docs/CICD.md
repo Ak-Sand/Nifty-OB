@@ -22,6 +22,8 @@ bash scripts/setup_github_envs.sh Ak-Sand/Nifty-OB
 
 Then in GitHub → Settings → Environments → **prod** → add yourself as a required reviewer.
 
+Branch protection on private repos requires GitHub Pro. Until then, use PR discipline (`dev` → `master`) and rely on CI status.
+
 ## Workflows
 
 - `.github/workflows/ci.yml` — lint + mocked pytest on PRs/pushes to `dev`/`master`
