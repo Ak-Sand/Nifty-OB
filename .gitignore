@@ -1,0 +1,4 @@
+# Repo-root ignores (monorepo)
+.DS_Store
+**/.env
+!**/.env.example

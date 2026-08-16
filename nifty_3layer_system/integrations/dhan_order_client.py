@@ -34,6 +34,7 @@ except ImportError:
 
 
 IST = timezone(timedelta(hours=5, minutes=30))
+DEFAULT_BASE_URL = "https://api.dhan.co/v2"
 
 
 class DhanOrderClient:
@@ -50,8 +51,18 @@ class DhanOrderClient:
             raise RuntimeError("DHAN_CLIENT_ID / DHAN_ACCESS_TOKEN not set in .env")
         self._client_id = client_id
         self._access_token = access_token
-        self.dhan = dhanhq(client_id, access_token)
-        logger.info(f"✓ DhanOrderClient initialized | Client: {client_id}")
+        self.dhan = self._build_client(client_id, access_token)
+        logger.info(f"✓ DhanOrderClient initialized | Client: {client_id} | base={self.dhan.base_url}")
+
+    @staticmethod
+    def _resolve_base_url() -> str:
+        return (os.getenv("DHAN_BASE_URL", "") or DEFAULT_BASE_URL).rstrip("/")
+
+    def _build_client(self, client_id: str, access_token: str):
+        client = dhanhq(client_id, access_token)
+        # dhanhq 1.3.x defaults to retired v1 host; force v2 for all REST calls.
+        client.base_url = self._resolve_base_url()
+        return client
 
     def _refresh_client_if_needed(self):
         load_dotenv(override=True)
@@ -60,10 +71,12 @@ class DhanOrderClient:
         if not client_id or not access_token:
             raise RuntimeError("DHAN_CLIENT_ID / DHAN_ACCESS_TOKEN not set in .env")
         if client_id == self._client_id and access_token == self._access_token:
+            # Keep base_url pinned even if SDK internals reset it.
+            self.dhan.base_url = self._resolve_base_url()
             return
         self._client_id = client_id
         self._access_token = access_token
-        self.dhan = dhanhq(client_id, access_token)
+        self.dhan = self._build_client(client_id, access_token)
         logger.info(f"✓ Reloaded DhanOrderClient credentials | Client: {client_id}")
 
     # ── Fund Limits ──
@@ -161,8 +174,14 @@ class DhanOrderClient:
             self._refresh_client_if_needed()
             resp = self.dhan.get_order_list()
             if resp and resp.get("status") == "success":
-                return {"success": True, "orders": resp.get("data", [])}
-            return {"success": True, "orders": []}
+                return {"success": True, "orders": resp.get("data", []) or []}
+            # Never pretend a failed broker call is an empty book — sync would
+            # otherwise close all local live rows and drop SL tracking.
+            return {
+                "success": False,
+                "orders": [],
+                "error": str((resp or {}).get("remarks") or resp or "Dhan get_order_list failed"),
+            }
         except Exception as e:
             return {"success": False, "orders": [], "error": str(e)}
 
@@ -172,8 +191,12 @@ class DhanOrderClient:
             self._refresh_client_if_needed()
             resp = self.dhan.get_trade_book()
             if resp and resp.get("status") == "success":
-                return {"success": True, "trades": resp.get("data", [])}
-            return {"success": True, "trades": []}
+                return {"success": True, "trades": resp.get("data", []) or []}
+            return {
+                "success": False,
+                "trades": [],
+                "error": str((resp or {}).get("remarks") or resp or "Dhan get_trade_book failed"),
+            }
         except Exception as e:
             return {"success": False, "trades": [], "error": str(e)}
 
@@ -183,8 +206,12 @@ class DhanOrderClient:
             self._refresh_client_if_needed()
             resp = self.dhan.get_positions()
             if resp and resp.get("status") == "success":
-                return {"success": True, "positions": resp.get("data", [])}
-            return {"success": True, "positions": []}
+                return {"success": True, "positions": resp.get("data", []) or []}
+            return {
+                "success": False,
+                "positions": [],
+                "error": str((resp or {}).get("remarks") or resp or "Dhan get_positions failed"),
+            }
         except Exception as e:
             return {"success": False, "positions": [], "error": str(e)}
 

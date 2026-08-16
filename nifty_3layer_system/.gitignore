@@ -25,12 +25,23 @@ Thumbs.db
 .coverage
 htmlcov/
 
+# Secrets — never commit live credentials
+.env
+.env.*
+!.env.example
+
 # Data
 *.csv
 !data/levels_NIFTY.csv
+data/*.db
+data/*.pid
+data/dashboard.pid
+data/position_risk.json
+data/trading_mode.json
 
 # Logs
 *.log
+data/*.log
 
 # Cache
 .cache/

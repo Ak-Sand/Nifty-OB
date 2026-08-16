@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create/publish (e.g. v1.0.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build release artifact
+    runs-on: ubuntu-latest
+    environment: prod
+    # Never inject live broker tokens into this job.
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve tag name
+        id: meta
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=manual-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Pack nifty_3layer_system (no secrets / runtime DB)
+        run: |
+          mkdir -p dist
+          rsync -a \
+            --exclude '.env' \
+            --exclude '.env.*' \
+            --exclude '.venv' \
+            --exclude 'venv' \
+            --exclude '__pycache__' \
+            --exclude '*.pyc' \
+            --exclude 'data/*.db' \
+            --exclude 'data/*.pid' \
+            --exclude 'data/dashboard.pid' \
+            --exclude 'data/position_risk.json' \
+            --exclude 'data/trading_mode.json' \
+            --exclude '*.log' \
+            --exclude '.pytest_cache' \
+            nifty_3layer_system/ dist/nifty_3layer_system/
+          # Keep template only
+          test -f dist/nifty_3layer_system/.env.example
+          test ! -f dist/nifty_3layer_system/.env
+          cd dist
+          zip -r "../nifty_3layer_system-${{ steps.meta.outputs.tag }}.zip" nifty_3layer_system
+          cd ..
+          ls -lh "nifty_3layer_system-${{ steps.meta.outputs.tag }}.zip"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: nifty_3layer_system-${{ steps.meta.outputs.tag }}.zip
+          body: |
+            ## Manual deploy (trading Mac / Windows)
+
+            1. Download the zip from this release.
+            2. Extract over a **copy** of the app — do not experiment on the live folder.
+            3. Keep your local `.env` (never from git).
+            4. Restart with `deployment/macos/start-dashboard.sh` or Windows `START_DASHBOARD.bat`.
+
+            No auto-deploy. SL remains app-managed (same trailing line).
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
