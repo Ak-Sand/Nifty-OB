@@ -3164,7 +3164,10 @@ async function enterPosition(optionType, strike, ltp, securityId, lotSizePerLot,
     const totalLots = (lotSizePerLot || 1) * qty;
     const requestedOrderType = String(orderOptions?.orderType || 'MARKET').toUpperCase();
     const requestedPrice = requestedOrderType === 'LIMIT' ? Number(orderOptions?.price || ltp || 0) : 0;
-    const attachDefaultSl = !!orderOptions?.attachDefaultSl;
+    // Every entry gets the default protective stop; the caller can only opt out
+    // explicitly. Positions must never sit unprotected because they were opened
+    // from the option chain instead of the MMM page.
+    const attachDefaultSl = orderOptions?.attachDefaultSl !== false;
     console.log(`[enterPosition] mode=${tradingMode} | ${optionType} ${strike} @ ${ltp} | secId=${securityId} | lots=${totalLots}`);
 
     // ── Double-click guard (3s cooldown) ──
@@ -3754,6 +3757,8 @@ function connectOptionStream() {
       const msg = JSON.parse(event.data);
       if (msg.type === 'option_tick') {
         updateOptionLtp(msg.security_id, msg.ltp, msg.strike, msg.option_type);
+      } else if (msg.type === 'sl_update') {
+        _handleServerSlUpdate(msg);
       } else if (msg.type === 'alert') {
         _handleServerAlert(msg);
       }
@@ -4010,11 +4015,22 @@ function _mmmFindSlPositionForSide(side) {
 
 function _mmmEffectiveRiskSl(risk) {
   const r = risk || {};
-  const trail = Number(r.trailing_sl || 0);
-  const base = Number(r.sl || 0);
-  // Worker exits on trailing_sl when present — show that on chart/inputs
-  if (trail > 0) return trail;
-  return base > 0 ? base : 0;
+  // One canonical stop: `sl` is both the manual level and the trailed level.
+  // `trailing_sl` is only read for state written by an older build.
+  const sl = Number(r.sl || 0);
+  if (sl > 0) return sl;
+  const legacyTrail = Number(r.trailing_sl || 0);
+  return legacyTrail > 0 ? legacyTrail : 0;
+}
+
+function _positionLivePremium(pos) {
+  const p = pos || {};
+  const candidates = [p.current_ltp, p.ltp, p.entry_ltp];
+  for (const c of candidates) {
+    const v = Number(c || 0);
+    if (v > 0) return v;
+  }
+  return 0;
 }
 
 function _mmmChartForSide(side) {
@@ -4134,6 +4150,28 @@ function _mmmSyncTradeSlLinesFromPositions() {
   });
 }
 
+function _handleServerSlUpdate(msg) {
+  // The worker ratcheted the canonical stop — mirror it on the chart line, the
+  // badge and the position SL input so the UI edits the same value.
+  const posId = Number(msg?.position_id || 0);
+  const sl = Number(msg?.sl || 0);
+  if (!(posId > 0) || !(sl > 0)) return;
+
+  const risk = { ...(_positionRiskCache[posId] || {}) };
+  risk.sl = sl;
+  risk.trail_high = Number(msg.trail_high || risk.trail_high || 0);
+  risk.trail_armed = !!msg.trail_armed;
+  risk.sl_source = 'trailing';
+  delete risk.trailing_sl;
+  _positionRiskCache[posId] = risk;
+
+  const slInput = document.getElementById(_positionFieldId('mmmPos', 'sl', posId))
+    || document.getElementById(_positionFieldId('pos', 'sl', posId));
+  if (slInput && document.activeElement !== slInput) slInput.value = sl.toFixed(2);
+
+  _mmmSyncTradeSlLinesFromPositions();
+}
+
 async function _hydratePositionRiskCache() {
   try {
     const res = await fetch('/api/risk-status');
@@ -4248,13 +4286,13 @@ async function _mmmPlaceSlAtPrice(side, rawPrice) {
   const pos = activePositions[posId] || _mmmFindSlPositionForSide(side);
   let price = Number(rawPrice);
   if (!(price > 0) || !posId) return;
-  const entry = Number(pos?.entry_ltp || 0);
-  if (entry > 0 && price >= entry) {
-    showOutcomeToast('SL', `SL must be below entry ₹${entry.toFixed(2)}`, 0);
+  // The stop is a single draggable line: below entry it protects, above entry it
+  // locks profit. The only hard rule is that it stays under the live premium.
+  const premium = _positionLivePremium(pos);
+  if (premium > 0 && price >= premium) {
+    showOutcomeToast('SL', `SL must be below live premium ₹${premium.toFixed(2)}`, 0);
     return;
   }
-  // Match server: leave ≥1% room under entry
-  if (entry > 0) price = Math.min(price, Math.round(entry * 0.99 * 100) / 100);
   price = Math.round(Math.max(0.05, price) * 100) / 100;
 
   _mmmDrawTradeSlLine(side, price, posId, pos?.strike);

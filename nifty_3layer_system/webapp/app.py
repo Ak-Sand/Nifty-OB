@@ -1,6 +1,7 @@
 import sys
 import os
 import re
+import threading
 import time
 import sqlite3
 import requests
@@ -98,6 +99,7 @@ HOLD_WINDOW_SECONDS = 3 * 60  # 3-minute cadence — scalping needs faster refre
 _dhan_ws: Optional[DhanWebSocket] = None          # global reference to Dhan WS
 _event_loop = None                                 # asyncio event loop reference
 OPTION_LTP_CACHE: Dict[str, float] = {}            # security_id → live LTP
+OPTION_TICK_TS: Dict[str, float] = {}              # security_id → monotonic receipt time
 _oc_sec_id_meta: Dict[str, dict] = {}              # security_id → {strike, type, symbol}
 _oc_ws_clients: Set[WebSocket] = set()             # option-stream WS clients
 _oc_subscribed_ids: set = set()                    # currently subscribed option security IDs
@@ -117,10 +119,19 @@ _HARD_STOP_KILL_REASONS: Set[str] = {
     "LIVE_UNREALIZED_LOSS_LIMIT",
     "LIVE_DAILY_LOSS_LIMIT",
 }
-_TRAILING_SL_PCT: float = 0.50     # Once armed, lock 50% of favorable move
-_TRAIL_ARM_PCT: float = 0.10       # Need +10% of entry in profit before trailing arms
-_TRAIL_ARM_ABS: float = 5.0        # Or at least ₹5 premium move
-_TRAIL_BUFFER_PCT: float = 0.04    # Keep trail at least 4% below live LTP
+# ── Trailing stop parameters (tuned for Indian index option premiums) ──
+# Weekly NIFTY/BANKNIFTY/SENSEX premiums spike and mean-revert within seconds, so
+# the stop arms late, locks only a quarter of the move, and keeps a wide buffer
+# under the last print. Without this the first ratchet lands on top of price and
+# gets tagged on the very next pullback.
+_TRAILING_SL_PCT: float = 0.25     # Once armed, lock 25% of the favorable move
+_TRAIL_ARM_PCT: float = 0.15       # Need +15% of entry in profit before trailing arms
+_TRAIL_ARM_ABS: float = 8.0        # Or at least ₹8 premium move
+_TRAIL_BUFFER_PCT: float = 0.08    # Keep trail at least 8% below live LTP
+_TRAIL_CONFIRM_TICKS: int = 3      # A new high must hold this many fresh ticks
+_TRAIL_STEP_FRACTION: float = 0.50 # Each raise closes only half the remaining gap
+_TRAIL_MIN_STEP: float = 0.05      # Ignore sub-tick raises (one option tick)
+_TICK_STALE_SECONDS: float = 3.0   # Trail/exit only on ticks newer than this
 _EXPIRY_CACHE: Dict[str, Dict[str, Any]] = {}
 _EXPIRY_CACHE_TTL_SECONDS: int = 4 * 60 * 60
 
@@ -138,8 +149,149 @@ except Exception as _oc_err:
     import traceback; traceback.print_exc()
 
 # ── Position SL/Target tracking ──
-# posId → {"sl": float, "target": float, "trail_high": float, "trailing_sl": float}
+# posId → {"sl": float, "target": float, "trail_high": float, "high_streak": int,
+#          "trail_armed": bool, "first_step_done": bool, "sl_manual": bool}
+# "sl" is the single canonical active stop: the protective stop before any profit
+# lock and the trailed stop afterwards. There is no separate trailing_sl value.
 _POSITION_RISK: Dict[int, dict] = {}
+
+# Positions with an exit already in flight, so SL / target / manual / kill-switch
+# paths can never submit two SELL orders for the same position.
+_EXIT_CLAIMS: Set[int] = set()
+_EXIT_CLAIMS_LOCK = threading.Lock()
+# posId → monotonic time before which a failed exit must not be retried
+_EXIT_RETRY_AFTER: Dict[int, float] = {}
+
+
+def _claim_exit(pos_id: int) -> bool:
+    """Reserve a position for exit. Returns False when an exit is already running."""
+    with _EXIT_CLAIMS_LOCK:
+        if pos_id in _EXIT_CLAIMS:
+            return False
+        _EXIT_CLAIMS.add(pos_id)
+        return True
+
+
+def _release_exit(pos_id: int) -> None:
+    with _EXIT_CLAIMS_LOCK:
+        _EXIT_CLAIMS.discard(pos_id)
+
+
+def _exit_in_flight(pos_id: int) -> bool:
+    with _EXIT_CLAIMS_LOCK:
+        return pos_id in _EXIT_CLAIMS
+
+
+def _record_option_tick(sec_id: str, ltp: float) -> None:
+    """Store the latest option premium together with its receipt time."""
+    try:
+        price = float(ltp)
+    except (TypeError, ValueError):
+        return
+    if price <= 0:
+        return
+    OPTION_LTP_CACHE[sec_id] = price
+    OPTION_TICK_TS[sec_id] = time.monotonic()
+
+
+def _option_quote(sec_id: str) -> tuple:
+    """Return (ltp, age_seconds) for a contract. age is None when never ticked."""
+    ltp = OPTION_LTP_CACHE.get(sec_id)
+    if ltp is None:
+        return None, None
+    ts = OPTION_TICK_TS.get(sec_id)
+    age = None if ts is None else max(0.0, time.monotonic() - ts)
+    return float(ltp), age
+
+
+def _is_fresh_quote(age: Optional[float], max_age: float = _TICK_STALE_SECONDS) -> bool:
+    return age is not None and age <= max_age
+
+
+def compute_trailed_sl(
+    entry: float,
+    current_sl: float,
+    ltp: float,
+    trail_high: float,
+    pending_high: float = 0.0,
+    high_streak: int = 0,
+    first_step_done: bool = False,
+    lock_pct: Optional[float] = None,
+    arm_pct: float = _TRAIL_ARM_PCT,
+    arm_abs: float = _TRAIL_ARM_ABS,
+    buffer_pct: float = _TRAIL_BUFFER_PCT,
+    confirm_ticks: int = _TRAIL_CONFIRM_TICKS,
+    step_fraction: float = _TRAIL_STEP_FRACTION,
+    min_step: float = _TRAIL_MIN_STEP,
+) -> Dict[str, Any]:
+    """
+    Indian-options trailing stop: ratchet one canonical stop upward only.
+
+    Three guards keep the stop off the back of price, which is what caused exits
+    on the very first trail:
+      * a new high must hold for `confirm_ticks` consecutive fresh ticks, so a
+        single spike print cannot lift the stop;
+      * the lock is a small fraction of the move measured from entry, and is
+        additionally capped `buffer_pct` under the last traded premium;
+      * every raise closes only `step_fraction` of the remaining gap, so the stop
+        eases upward instead of jumping onto price in one tick.
+
+    Returns the updated trail state; "sl" is None when nothing should change.
+    """
+    entry = float(entry or 0.0)
+    ltp = float(ltp or 0.0)
+    current_sl = float(current_sl or 0.0)
+    trail_high = float(trail_high or entry)
+    pending_high = float(pending_high or 0.0)
+    high_streak = int(high_streak or 0)
+
+    state: Dict[str, Any] = {
+        "sl": None,
+        "trail_high": trail_high,
+        "pending_high": pending_high,
+        "high_streak": high_streak,
+        "trail_armed": bool(first_step_done),
+        "first_step_done": bool(first_step_done),
+    }
+    if entry <= 0 or ltp <= 0:
+        return state
+
+    # ── Confirm a new high before trusting it ──
+    if ltp > trail_high:
+        state["high_streak"] = high_streak + 1
+        # Confirm the level that actually held, not the spike tip: the lowest
+        # print of the streak is the part of the move price sustained.
+        state["pending_high"] = ltp if pending_high <= 0 else min(pending_high, ltp)
+        if state["high_streak"] >= max(1, int(confirm_ticks)):
+            state["trail_high"] = state["pending_high"]
+            state["pending_high"] = 0.0
+            state["high_streak"] = 0
+    else:
+        # Spike rejected — price fell back to/below the confirmed high.
+        state["high_streak"] = 0
+        state["pending_high"] = 0.0
+
+    confirmed_high = float(state["trail_high"])
+    move = confirmed_high - entry
+    arm_need = max(float(arm_abs), entry * float(arm_pct))
+    if move < arm_need:
+        return state
+
+    fraction = _TRAILING_SL_PCT if lock_pct is None else float(lock_pct)
+    raw_lock = entry + (move * fraction)
+    max_by_ltp = ltp * (1.0 - float(buffer_pct))
+    target = min(raw_lock, max_by_ltp)
+
+    # Ease toward the target instead of jumping the whole distance at once.
+    candidate = round(current_sl + float(step_fraction) * max(0.0, target - current_sl), 2)
+
+    # Sub-tick raises would churn state and broadcasts without changing risk.
+    if candidate - current_sl >= float(min_step) and candidate < ltp:
+        state["sl"] = candidate
+        state["trail_armed"] = True
+        state["first_step_done"] = True
+
+    return state
 
 
 def _save_trading_mode_state() -> None:
@@ -176,6 +328,26 @@ def _save_position_risk_state() -> None:
         logger.debug(f"position risk save skipped: {e}")
 
 
+def _migrate_risk_entry(risk: dict) -> dict:
+    """Fold the legacy separate trailing_sl into the single canonical `sl`."""
+    entry = dict(risk or {})
+    legacy_trail = entry.pop("trailing_sl", None)
+    try:
+        legacy_val = float(legacy_trail or 0.0)
+    except (TypeError, ValueError):
+        legacy_val = 0.0
+    try:
+        current = float(entry.get("sl") or 0.0)
+    except (TypeError, ValueError):
+        current = 0.0
+    if legacy_val > current:
+        entry["sl"] = round(legacy_val, 2)
+    entry.setdefault("high_streak", 0)
+    entry.setdefault("pending_high", 0.0)
+    entry.setdefault("first_step_done", legacy_val > 0)
+    return entry
+
+
 def _load_position_risk_state() -> None:
     """Restore SL/target map and drop entries for already-closed positions."""
     global _POSITION_RISK
@@ -186,7 +358,7 @@ def _load_position_risk_state() -> None:
         loaded: Dict[int, dict] = {}
         for key, val in (data or {}).items():
             try:
-                loaded[int(key)] = dict(val or {})
+                loaded[int(key)] = _migrate_risk_entry(val)
             except Exception:
                 continue
         if not loaded:
@@ -202,8 +374,8 @@ def _load_position_risk_state() -> None:
         except Exception:
             open_ids = set(loaded.keys())
         _POSITION_RISK = {pid: risk for pid, risk in loaded.items() if pid in open_ids}
-        if len(_POSITION_RISK) != len(loaded):
-            _save_position_risk_state()
+        # Persist immediately so the migrated (canonical `sl`) shape is on disk.
+        _save_position_risk_state()
         logger.info(f"Restored position risk for {len(_POSITION_RISK)} open position(s)")
     except Exception as e:
         logger.debug(f"position risk load skipped: {e}")
@@ -368,7 +540,7 @@ async def _start_dhan_stream():
 
         # ── Option contract ticks ──
         if sec_id in _oc_sec_id_meta:
-            OPTION_LTP_CACHE[sec_id] = tick.ltp
+            _record_option_tick(sec_id, tick.ltp)
             meta = _oc_sec_id_meta[sec_id]
             payload = {
                 "type": "option_tick",
@@ -453,6 +625,119 @@ async def _start_dhan_stream():
 # REAL-TIME OPTION TICK STREAMING
 # ══════════════════════════════════════════════════════════════════
 
+def _segment_for_symbol(symbol: str) -> str:
+    return "BSE_FNO" if str(symbol or "").upper() == "SENSEX" else "NSE_FNO"
+
+
+def _open_position_contracts() -> List[dict]:
+    """Every open position's contract, across all symbols (SL depends on these ticks)."""
+    contracts: List[dict] = []
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT DISTINCT security_id, strike, option_type, symbol
+            FROM option_positions WHERE status = 'OPEN' AND security_id > 0
+            """
+        )
+        for row in cur.fetchall():
+            sec_id = str(row["security_id"] or "")
+            if not sec_id or sec_id == "0":
+                continue
+            contracts.append({
+                "security_id": sec_id,
+                "strike": row["strike"],
+                "option_type": row["option_type"],
+                "symbol": str(row["symbol"] or "NIFTY").upper(),
+            })
+        conn.close()
+    except Exception as e:
+        logger.debug(f"open position contract lookup failed: {e}")
+    return contracts
+
+
+def _register_position_contract_meta(contracts: List[dict]) -> None:
+    """Keep metadata for position contracts so their ticks are never dropped."""
+    for c in contracts:
+        sec_id = str(c["security_id"])
+        existing = _oc_sec_id_meta.get(sec_id) or {}
+        _oc_sec_id_meta[sec_id] = {
+            "strike": c.get("strike", existing.get("strike")),
+            "type": c.get("option_type", existing.get("type")),
+            "symbol": c.get("symbol", existing.get("symbol")),
+        }
+
+
+async def _ensure_position_subscriptions() -> int:
+    """Subscribe any open-position contract that is not currently subscribed."""
+    if not _dhan_ws or not _dhan_ws.is_connected:
+        return 0
+    contracts = await asyncio.to_thread(_open_position_contracts)
+    if not contracts:
+        return 0
+    _register_position_contract_meta(contracts)
+    missing = [c for c in contracts if str(c["security_id"]) not in _oc_subscribed_ids]
+    if not missing:
+        return 0
+    instruments = [
+        {"exchange_segment": _segment_for_symbol(c["symbol"]), "security_id": str(c["security_id"])}
+        for c in missing
+    ]
+    if await _dhan_ws.subscribe_batch_ticker(instruments):
+        _oc_subscribed_ids.update(str(c["security_id"]) for c in missing)
+        logger.info(f"✓ Subscribed {len(missing)} open-position contract(s) for SL tracking")
+        return len(missing)
+    logger.warning(f"Failed to subscribe {len(missing)} open-position contract(s) — will retry")
+    return 0
+
+
+_RESUBSCRIBE_NEXT_ATTEMPT: float = 0.0
+
+
+def _request_position_resubscribe(min_interval: float = 5.0) -> bool:
+    """Ask for a subscription repair, at most once every `min_interval` seconds."""
+    global _RESUBSCRIBE_NEXT_ATTEMPT
+    now = time.monotonic()
+    if now < _RESUBSCRIBE_NEXT_ATTEMPT:
+        return False
+    _RESUBSCRIBE_NEXT_ATTEMPT = now + float(min_interval)
+    asyncio.create_task(_ensure_position_subscriptions())
+    return True
+
+
+def _register_entry_contract(sec_id: str, symbol: str, strike, option_type: str, seed_price: float = 0.0) -> None:
+    """Track a freshly entered contract and get it subscribed for SL ticks.
+
+    Called from sync request handlers: metadata is registered immediately so ticks
+    are accepted, and the actual subscribe runs on the event loop where only a
+    successful send marks the contract as subscribed.
+    """
+    sec_id = str(sec_id or "")
+    if not sec_id or sec_id == "0":
+        return
+    _register_position_contract_meta([{
+        "security_id": sec_id,
+        "strike": strike,
+        "option_type": str(option_type or "").upper(),
+        "symbol": str(symbol or "NIFTY").upper(),
+    }])
+    try:
+        price = float(seed_price or 0.0)
+    except (TypeError, ValueError):
+        price = 0.0
+    if price > 0:
+        # Seed the display price only — no tick timestamp, so the stop waits for a
+        # real market print before it can trigger anything.
+        OPTION_LTP_CACHE.setdefault(sec_id, price)
+    if _event_loop is not None:
+        try:
+            asyncio.run_coroutine_threadsafe(_ensure_position_subscriptions(), _event_loop)
+        except Exception as e:
+            logger.debug(f"entry subscribe skipped for {sec_id}: {e}")
+
+
 async def _subscribe_option_strikes(symbol: str, ws_strikes: list, all_strikes: list = None):
     """Subscribe to option contract ticks via Dhan WebSocket.
     Subscribes near-ATM strikes + keeps open position strikes always subscribed."""
@@ -462,22 +747,14 @@ async def _subscribe_option_strikes(symbol: str, ws_strikes: list, all_strikes: 
         logger.warning("Dhan WS not connected, cannot subscribe to options")
         return
 
-    exc_seg_str = "NSE_FNO" if symbol in ("NIFTY", "BANKNIFTY") else "BSE_FNO"
+    exc_seg_str = _segment_for_symbol(symbol)
 
-    # Get open position security IDs — must stay subscribed
-    position_sec_ids = set()
-    try:
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT security_id FROM option_positions WHERE UPPER(symbol) = ? AND status = 'OPEN' AND security_id > 0",
-            (symbol.upper(),)
-        )
-        for row in cursor.fetchall():
-            position_sec_ids.add(str(row[0]))
-        conn.close()
-    except Exception:
-        pass
+    # Open positions across every symbol must stay subscribed — the SL/trailing
+    # worker has no other price source, so switching the chain to another index
+    # must never drop the contract we are actually holding.
+    open_contracts = await asyncio.to_thread(_open_position_contracts)
+    _register_position_contract_meta(open_contracts)
+    position_sec_ids = {str(c["security_id"]) for c in open_contracts}
 
     gann_sec_ids = {sec_id for sec_ids in _GANN_PREMIUM_SEC_IDS.values() for sec_id in sec_ids}
     focused_sec_ids = set(_oc_focus_sec_ids_by_symbol.get(symbol.upper(), set()))
@@ -506,7 +783,15 @@ async def _subscribe_option_strikes(symbol: str, ws_strikes: list, all_strikes: 
     # Unsubscribe old contracts EXCEPT position ones and Gann premium chart contracts
     old_to_unsub = _oc_subscribed_ids - preserve_sec_ids
     if old_to_unsub:
-        old_instruments = [{"exchange_segment": exc_seg_str, "security_id": sid} for sid in old_to_unsub]
+        old_instruments = [
+            {
+                "exchange_segment": _segment_for_symbol(
+                    (_oc_sec_id_meta.get(sid) or {}).get("symbol") or symbol
+                ),
+                "security_id": sid,
+            }
+            for sid in old_to_unsub
+        ]
         try:
             await _dhan_ws.unsubscribe_batch_ticker(old_instruments)
         except Exception as e:
@@ -515,12 +800,15 @@ async def _subscribe_option_strikes(symbol: str, ws_strikes: list, all_strikes: 
     # Preserve metadata and LTP cache for position contracts and Gann premium chart contracts
     kept_meta = {k: v for k, v in _oc_sec_id_meta.items() if k in preserve_sec_ids}
     kept_ltp = {k: v for k, v in OPTION_LTP_CACHE.items() if k in preserve_sec_ids}
+    kept_ts = {k: v for k, v in OPTION_TICK_TS.items() if k in preserve_sec_ids}
     _oc_subscribed_ids.clear()
     _oc_sec_id_meta.clear()
     _oc_sec_id_meta.update(kept_meta)
     _oc_subscribed_ids.update(preserve_sec_ids)
     OPTION_LTP_CACHE.clear()
     OPTION_LTP_CACHE.update(kept_ltp)  # Restore position LTPs — never lose live prices
+    OPTION_TICK_TS.clear()
+    OPTION_TICK_TS.update(kept_ts)
 
     # Build new instrument list from WS-range strikes
     new_instruments = []
@@ -565,31 +853,41 @@ async def _resubscribe_tracked_option_contracts():
     """Replay tracked option subscriptions after the Dhan WS reconnects."""
     global _oc_subscribed_ids
 
-    if not _dhan_ws or not _dhan_ws.is_connected or not _oc_sec_id_meta:
+    if not _dhan_ws or not _dhan_ws.is_connected:
+        return
+
+    # A reconnect invalidates every server-side subscription, so rebuild from the
+    # open position book first — those ticks drive SL and trailing.
+    _register_position_contract_meta(await asyncio.to_thread(_open_position_contracts))
+    _oc_subscribed_ids.clear()
+
+    if not _oc_sec_id_meta:
         return
 
     instruments = []
     restored_ids = set()
     for sec_id, meta in list(_oc_sec_id_meta.items()):
         sec_id = str(sec_id or "")
-        symbol = str(meta.get("symbol") or "").upper()
+        symbol = str((meta or {}).get("symbol") or "").upper()
         if not sec_id or sec_id == "0" or symbol not in ("NIFTY", "BANKNIFTY", "SENSEX"):
             continue
-        exc_seg_str = "BSE_FNO" if symbol == "SENSEX" else "NSE_FNO"
-        instruments.append({"exchange_segment": exc_seg_str, "security_id": sec_id})
+        instruments.append({"exchange_segment": _segment_for_symbol(symbol), "security_id": sec_id})
         restored_ids.add(sec_id)
 
     if not instruments:
         return
 
-    await _dhan_ws.subscribe_batch_ticker(instruments)
-    _oc_subscribed_ids.update(restored_ids)
-    logger.info(f"✓ Re-subscribed {len(instruments)} tracked option contracts after Dhan WS reconnect")
+    if await _dhan_ws.subscribe_batch_ticker(instruments):
+        _oc_subscribed_ids.update(restored_ids)
+        logger.info(f"✓ Re-subscribed {len(instruments)} tracked option contracts after Dhan WS reconnect")
+    else:
+        logger.warning("Re-subscribe after reconnect failed — subscription watchdog will retry")
 
 
 async def _option_subscription_worker():
     """Background worker: picks up pending option subscription requests."""
     global _oc_pending_subscribe
+    tick = 0
     while True:
         if _oc_pending_subscribe and _dhan_ws and _dhan_ws.is_connected:
             data = _oc_pending_subscribe
@@ -599,6 +897,14 @@ async def _option_subscription_worker():
                 data.get("ws_strikes", data.get("strikes", [])),
                 data.get("all_strikes")
             )
+        tick += 1
+        # Watchdog: every ~10s make sure every open position is still subscribed,
+        # regardless of which chain the UI is showing.
+        if tick % 20 == 0:
+            try:
+                await _ensure_position_subscriptions()
+            except Exception as e:
+                logger.debug(f"position subscription watchdog skipped: {e}")
         await asyncio.sleep(0.5)
 
 
@@ -824,145 +1130,169 @@ async def _gann_trade_alert_worker():
 # AUTO SL/TARGET EXIT + TRAILING SL WORKER
 # ══════════════════════════════════════════════════════════════════
 
-async def _auto_sl_target_worker():
-    """Every 1s: check all open positions against their SL/Target.
-    - If LTP <= SL → auto-exit (SL hit)
-    - If LTP >= Target → auto-exit (Target hit)
-    - Trailing SL: as price moves in favor, SL ratchets up by trail %
-    - Time-based exit: auto-close if position held > _TIME_EXIT_MINUTES with flat P&L
-    Also checks daily loss limit (kill switch).
-    Every 5s: reconcile live positions with Dhan (close ghosts + clear SL)."""
-    ist = IST
-    reconcile_tick = 0
+async def _broker_reconcile_worker():
+    """Every 5s: reconcile the local live book with Dhan (close ghosts + clear SL).
 
+    Runs on its own task so a slow broker call can never delay the 1s SL loop.
+    """
+    while True:
+        await asyncio.sleep(5)
+        if dhan_order_client is None:
+            continue
+        try:
+            sync_result = await asyncio.to_thread(_sync_live_positions_with_broker, False)
+            if sync_result.get("closed"):
+                logger.info(f"Dhan sync closed {sync_result['closed']} ghost position(s)")
+        except Exception as sync_err:
+            logger.debug(f"Dhan position sync skipped: {sync_err}")
+
+        # Kill switch lives here too: it needs broker P&L, which must never be
+        # fetched from the 1s stop loop.
+        try:
+            await _check_daily_loss_limit()
+        except Exception as kill_err:
+            logger.debug(f"Daily loss check skipped: {kill_err}")
+
+
+async def _auto_sl_target_worker():
+    """Every 1s: evaluate every open position against its stop / target / time exit.
+
+    Kept deliberately thin: one deterministic pass per second, with all broker
+    work moved off this task, so the stop check never drifts.
+    """
     while True:
         await asyncio.sleep(1)
-        reconcile_tick += 1
-
-        # Keep local live book + SL map in sync with Dhan even when UI is closed
-        if dhan_order_client is not None and reconcile_tick % 5 == 0:
-            try:
-                sync_result = await asyncio.to_thread(_sync_live_positions_with_broker, False)
-                if sync_result.get("closed"):
-                    logger.info(f"Dhan sync closed {sync_result['closed']} ghost position(s)")
-            except Exception as sync_err:
-                logger.debug(f"Dhan position sync skipped: {sync_err}")
-
-        if not OPTION_LTP_CACHE:
-            continue
-
         try:
-            conn = sqlite3.connect(DB_PATH)
-            conn.row_factory = sqlite3.Row
-            cur = conn.cursor()
-            cur.execute("""
-                SELECT id, symbol, option_type, strike, security_id, entry_ltp, entry_time,
-                       lot_size, num_lots, trade_mode, current_ltp
-                FROM option_positions WHERE status = 'OPEN' AND security_id > 0
-            """)
-            rows = cur.fetchall()
-            conn.close()
-
-            if not rows:
-                continue
-
-            now_ist = datetime.now(ist)
-
-            for r in rows:
-                row = dict(r)
-                sec_id = str(row["security_id"])
-                ltp = OPTION_LTP_CACHE.get(sec_id)
-                if ltp is None:
-                    # Fallback to last synced DB LTP so SL can still fire if stream hiccups
-                    try:
-                        db_ltp = float(row.get("current_ltp") or 0)
-                    except Exception:
-                        db_ltp = 0.0
-                    if db_ltp > 0:
-                        ltp = db_ltp
-                    else:
-                        continue
-
-                pos_id = row["id"]
-                entry = row["entry_ltp"]
-                lot_size = row["lot_size"] or 1
-                risk = _POSITION_RISK.get(pos_id)
-
-                # ── Time-based exit (works even without SL/Target set) ──
-                entry_time_str = row["entry_time"]
-                if entry_time_str and _TIME_EXIT_MINUTES > 0:
-                    try:
-                        entry_dt = datetime.strptime(str(entry_time_str), '%Y-%m-%d %H:%M:%S').replace(tzinfo=ist)
-                        elapsed_min = (now_ist - entry_dt).total_seconds() / 60
-                        pnl_per_lot = abs(ltp - entry)
-                        if elapsed_min >= _TIME_EXIT_MINUTES and pnl_per_lot <= _TIME_EXIT_DEAD_ZONE:
-                            pnl = (ltp - entry) * lot_size
-                            if not await _auto_exit_managed_position(row, ltp, round(pnl, 2), "TIME_EXIT"):
-                                continue
-                            msg = (f"⏱️ <b>TIME EXIT</b> ({int(elapsed_min)}m)\n"
-                                   f"{row['option_type']} {row['strike']} x{row['num_lots'] or 1}\n"
-                                   f"Entry: ₹{entry} → Exit: ₹{ltp}\nP&L: ₹{pnl:.2f}")
-                            asyncio.create_task(_send_telegram(msg))
-                            asyncio.create_task(_broadcast_alert("TIME_EXIT", pos_id, row, ltp, pnl))
-                            continue
-                    except Exception:
-                        pass  # entry_time parsing issue — skip time check
-
-                if not risk:
-                    continue  # No SL/Target set for this position
-
-                sl = risk.get("trailing_sl") or risk.get("sl")
-                target = risk.get("target")
-                trail_high = risk.get("trail_high", entry)
-                base_sl = float(risk.get("sl") or 0.0)
-
-                # ── Trailing SL update (ONLY after meaningful profit) ──
-                # Bug fix: previously ANY tick above entry raised trailing_sl to
-                # ~entry, so the next bid flicker fired SL_HIT immediately.
-                if ltp > trail_high:
-                    risk["trail_high"] = float(ltp)
-                    trail_high = float(ltp)
-
-                move = float(trail_high) - float(entry)
-                arm_need = max(_TRAIL_ARM_ABS, float(entry) * _TRAIL_ARM_PCT)
-                if move >= arm_need and entry > 0:
-                    locked = float(entry) + (move * _TRAILING_SL_PCT)
-                    # Never place trail on top of live LTP — leave noise buffer
-                    max_trail = float(ltp) * (1.0 - _TRAIL_BUFFER_PCT)
-                    new_trailing_sl = min(locked, max_trail)
-                    # Only ratchet UP from the protective SL / prior trail
-                    floor = max(base_sl, float(risk.get("trailing_sl") or 0.0))
-                    if new_trailing_sl > floor and new_trailing_sl < float(ltp):
-                        risk["trailing_sl"] = round(new_trailing_sl, 2)
-                        sl = risk["trailing_sl"]
-                        _save_position_risk_state()
-
-                # ── Check SL hit ──
-                # Active stop may be trailing_sl above entry (profit lock) — that is valid.
-                if sl and float(ltp) <= float(sl):
-                    pnl = (float(ltp) - float(entry)) * lot_size
-                    if not await _auto_exit_managed_position(row, float(ltp), round(pnl, 2), "SL_HIT"):
-                        continue
-                    msg = f"⛔ <b>SL HIT</b>\n{row['option_type']} {row['strike']} x{row['num_lots'] or 1}\nEntry: ₹{entry} → Exit: ₹{ltp}\nP&L: ₹{pnl:.2f}"
-                    asyncio.create_task(_send_telegram(msg))
-                    asyncio.create_task(_broadcast_alert("SL_HIT", pos_id, row, ltp, pnl))
-                    continue
-
-                # ── Check Target hit ──
-                if target and ltp >= target:
-                    pnl = (ltp - entry) * lot_size
-                    if not await _auto_exit_managed_position(row, ltp, round(pnl, 2), "TARGET_HIT"):
-                        continue
-                    msg = f"🎯 <b>TARGET HIT</b>\n{row['option_type']} {row['strike']} x{row['num_lots'] or 1}\nEntry: ₹{entry} → Exit: ₹{ltp}\nP&L: ₹{pnl:.2f}"
-                    asyncio.create_task(_send_telegram(msg))
-                    asyncio.create_task(_broadcast_alert("TARGET_HIT", pos_id, row, ltp, pnl))
-                    continue
-
-            # ── Daily Loss Limit Check (Kill Switch) ──
-            await _check_daily_loss_limit()
-
+            await _evaluate_managed_positions()
         except Exception as e:
             logger.debug(f"Auto SL/Target worker error: {e}")
+
+
+async def _evaluate_managed_positions():
+    """One pass of the stop engine.
+    - If LTP <= SL → auto-exit (SL hit)
+    - If LTP >= Target → auto-exit (Target hit)
+    - Trailing: the single canonical `sl` ratchets up as price moves in favor
+    - Time-based exit: auto-close if position held > _TIME_EXIT_MINUTES with flat P&L
+
+    Deliberately free of broker calls (the kill switch runs in
+    `_broker_reconcile_worker`) so the stop check keeps a steady 1s cadence.
+
+    Trailing and exits only act on ticks newer than _TICK_STALE_SECONDS; a stale
+    or missing feed freezes the stop instead of firing on an old price.
+    """
+    ist = IST
+
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT id, symbol, option_type, strike, security_id, entry_ltp, entry_time,
+               lot_size, num_lots, trade_mode, current_ltp
+        FROM option_positions WHERE status = 'OPEN' AND security_id > 0
+    """)
+    rows = cur.fetchall()
+    conn.close()
+
+    if rows:
+        now_ist = datetime.now(ist)
+
+        for r in rows:
+            row = dict(r)
+            sec_id = str(row["security_id"])
+            pos_id = int(row["id"])
+            entry = row["entry_ltp"]
+            lot_size = row["lot_size"] or 1
+            risk = _POSITION_RISK.get(pos_id)
+
+            if _exit_in_flight(pos_id):
+                continue  # An exit is already being submitted for this position
+
+            ltp, tick_age = _option_quote(sec_id)
+            fresh = _is_fresh_quote(tick_age)
+            if not fresh:
+                # Never trail or exit off an old print: a frozen feed with a
+                # stale low would fire a stop the market never actually hit.
+                if risk is not None and not risk.get("feed_stale"):
+                    risk["feed_stale"] = True
+                    logger.warning(
+                        f"Feed stale for position {pos_id} ({row['option_type']} {row['strike']}) "
+                        f"— stop frozen at ₹{risk.get('sl')} until fresh ticks resume"
+                    )
+                if sec_id not in _oc_subscribed_ids:
+                    _request_position_resubscribe()
+                continue
+            if risk is not None and risk.get("feed_stale"):
+                risk["feed_stale"] = False
+                logger.info(f"Feed recovered for position {pos_id} — stop tracking resumed")
+
+            # ── Time-based exit (works even without SL/Target set) ──
+            entry_time_str = row["entry_time"]
+            if entry_time_str and _TIME_EXIT_MINUTES > 0:
+                try:
+                    entry_dt = datetime.strptime(str(entry_time_str), '%Y-%m-%d %H:%M:%S').replace(tzinfo=ist)
+                    elapsed_min = (now_ist - entry_dt).total_seconds() / 60
+                    pnl_per_lot = abs(ltp - entry)
+                    if elapsed_min >= _TIME_EXIT_MINUTES and pnl_per_lot <= _TIME_EXIT_DEAD_ZONE:
+                        pnl = round((ltp - entry) * lot_size, 2)
+                        msg = (f"⏱️ <b>TIME EXIT</b> ({int(elapsed_min)}m)\n"
+                               f"{row['option_type']} {row['strike']} x{row['num_lots'] or 1}\n"
+                               f"Entry: ₹{entry} → Exit: ₹{ltp}\nP&L: ₹{pnl:.2f}")
+                        _dispatch_managed_exit(row, ltp, pnl, "TIME_EXIT", msg)
+                        continue
+                except Exception:
+                    pass  # entry_time parsing issue — skip time check
+
+            if not risk:
+                continue  # No SL/Target set for this position
+
+            # ── One canonical stop: protective below entry, profit lock above ──
+            sl = risk.get("sl")
+            target = risk.get("target")
+
+            trail = compute_trailed_sl(
+                entry=float(entry or 0.0),
+                current_sl=float(sl or 0.0),
+                ltp=float(ltp),
+                trail_high=float(risk.get("trail_high") or entry or 0.0),
+                pending_high=float(risk.get("pending_high") or 0.0),
+                high_streak=int(risk.get("high_streak") or 0),
+                first_step_done=bool(risk.get("first_step_done")),
+            )
+            risk["trail_high"] = trail["trail_high"]
+            risk["pending_high"] = trail["pending_high"]
+            risk["high_streak"] = trail["high_streak"]
+            if trail["sl"] is not None:
+                prev_sl = sl
+                risk["sl"] = trail["sl"]
+                risk["first_step_done"] = True
+                risk["trail_armed"] = True
+                risk["sl_source"] = "trailing"
+                risk["sl_updated_at"] = datetime.now(ist).strftime('%Y-%m-%d %H:%M:%S')
+                sl = risk["sl"]
+                _save_position_risk_state()
+                logger.info(
+                    f"↗ Trail {row['option_type']} {row['strike']} (id {pos_id}): "
+                    f"SL ₹{prev_sl} → ₹{sl} | high ₹{risk['trail_high']} | LTP ₹{ltp}"
+                )
+                asyncio.create_task(_broadcast_sl_update(pos_id, float(sl), float(ltp), risk))
+
+            # ── Check SL hit ──
+            # The active stop may sit above entry (locked profit) — still valid.
+            if sl and float(ltp) <= float(sl):
+                pnl = round((float(ltp) - float(entry)) * lot_size, 2)
+                msg = (f"⛔ <b>SL HIT</b>\n{row['option_type']} {row['strike']} x{row['num_lots'] or 1}\n"
+                       f"Entry: ₹{entry} → Exit: ₹{ltp}\nP&L: ₹{pnl:.2f}")
+                _dispatch_managed_exit(row, float(ltp), pnl, "SL_HIT", msg)
+                continue
+
+            # ── Check Target hit ──
+            if target and ltp >= target:
+                pnl = round((ltp - entry) * lot_size, 2)
+                msg = (f"🎯 <b>TARGET HIT</b>\n{row['option_type']} {row['strike']} x{row['num_lots'] or 1}\n"
+                       f"Entry: ₹{entry} → Exit: ₹{ltp}\nP&L: ₹{pnl:.2f}")
+                _dispatch_managed_exit(row, ltp, pnl, "TARGET_HIT", msg)
+                continue
 
 
 async def _auto_exit_position(pos_id: int, exit_ltp: float, pnl: float, outcome: str):
@@ -987,7 +1317,52 @@ async def _auto_exit_position(pos_id: int, exit_ltp: float, pnl: float, outcome:
         logger.error(f"Auto exit error for pos {pos_id}: {e}")
 
 
-async def _auto_exit_managed_position(pos_row, exit_ltp: float, pnl: float, outcome: str) -> bool:
+async def _broadcast_sl_update(pos_id: int, sl: float, ltp: float, risk: dict):
+    """Push a trailed stop to the UI so the chart line and badge follow it live."""
+    payload = {
+        "type": "sl_update",
+        "position_id": pos_id,
+        "sl": round(float(sl), 2),
+        "ltp": round(float(ltp), 2),
+        "trail_high": round(float(risk.get("trail_high") or 0.0), 2),
+        "trail_armed": bool(risk.get("trail_armed")),
+        "source": "trailing",
+    }
+    await _broadcast_option_tick(payload)
+
+
+async def _run_managed_exit(pos_row: dict, exit_ltp: float, pnl: float, outcome: str, message: str):
+    """Execute a claimed exit off the 1s loop, then notify."""
+    pos_id = int(pos_row["id"])
+    try:
+        if not await _auto_exit_managed_position(pos_row, exit_ltp, pnl, outcome, claimed=True):
+            # Broker rejected — back off briefly instead of retrying every second.
+            _EXIT_RETRY_AFTER[pos_id] = time.monotonic() + 5.0
+            return
+        _EXIT_RETRY_AFTER.pop(pos_id, None)
+        asyncio.create_task(_send_telegram(message))
+        asyncio.create_task(_broadcast_alert(outcome, pos_id, pos_row, exit_ltp, pnl))
+    except Exception as e:
+        _EXIT_RETRY_AFTER[pos_id] = time.monotonic() + 5.0
+        logger.error(f"Managed exit {outcome} failed for position {pos_id}: {e}")
+    finally:
+        _release_exit(pos_id)
+
+
+def _dispatch_managed_exit(pos_row, exit_ltp: float, pnl: float, outcome: str, message: str) -> bool:
+    """Claim the position and run its exit as a task (never blocks the SL loop)."""
+    pos_id = int(pos_row["id"])
+    retry_at = _EXIT_RETRY_AFTER.get(pos_id)
+    if retry_at and time.monotonic() < retry_at:
+        return False
+    if not _claim_exit(pos_id):
+        return False
+    logger.info(f"⚡ {outcome} triggered for position {pos_id} @ ₹{exit_ltp}")
+    asyncio.create_task(_run_managed_exit(dict(pos_row), float(exit_ltp), float(pnl), outcome, message))
+    return True
+
+
+async def _auto_exit_managed_position(pos_row, exit_ltp: float, pnl: float, outcome: str, claimed: bool = False) -> bool:
     trade_mode = _normalize_trade_mode(pos_row.get("trade_mode"))
     pos_id = int(pos_row["id"])
     if trade_mode != "live":
@@ -1013,6 +1388,7 @@ async def _auto_exit_managed_position(pos_row, exit_ltp: float, pnl: float, outc
             False,
             f"auto_{outcome.lower()}_{pos_id}",
             f"Auto exit: {outcome}",
+            not claimed,
         )
         if result.get("success"):
             return True
@@ -1361,34 +1737,9 @@ async def _auto_subscribe_open_positions():
         return
 
     try:
-        conn = sqlite3.connect(DB_PATH)
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT DISTINCT security_id, strike, option_type, symbol
-            FROM option_positions
-            WHERE status = 'OPEN' AND security_id > 0
-        """)
-        rows = cur.fetchall()
-        conn.close()
-
-        if not rows:
-            logger.info("Auto-subscribe: No open positions to subscribe")
-            return
-
-        instruments = []
-        for r in rows:
-            sec_id = str(r["security_id"])
-            symbol = r["symbol"].upper()
-            exc_seg = "NSE_FNO" if symbol in ("NIFTY", "BANKNIFTY") else "BSE_FNO"
-            _oc_sec_id_meta[sec_id] = {"strike": r["strike"], "type": r["option_type"], "symbol": symbol}
-            _oc_subscribed_ids.add(sec_id)
-            instruments.append({"exchange_segment": exc_seg, "security_id": sec_id})
-
-        if instruments:
-            await _dhan_ws.subscribe_batch_ticker(instruments)
-            logger.info(f"✓ Auto-subscribed to {len(instruments)} open position contracts on startup")
-
+        subscribed = await _ensure_position_subscriptions()
+        if not subscribed:
+            logger.info("Auto-subscribe: no new open-position contracts to subscribe")
     except Exception as e:
         logger.error(f"Auto-subscribe failed: {e}")
 
@@ -2035,6 +2386,13 @@ def _sync_live_positions_with_broker(force: bool = True) -> Dict[str, Any]:
         for sym in symbols:
             imported += _reconcile_live_positions_for_symbol(conn, sym, broker_positions)
 
+    if imported and _event_loop is not None:
+        # Imported rows need live ticks before any stop can act on them.
+        try:
+            asyncio.run_coroutine_threadsafe(_ensure_position_subscriptions(), _event_loop)
+        except Exception as e:
+            logger.debug(f"post-import subscribe skipped: {e}")
+
     # Drop any risk rows whose position is no longer OPEN
     try:
         open_ids = set()
@@ -2405,6 +2763,7 @@ async def startup_event():
     asyncio.create_task(_position_ltp_sync_worker())
     asyncio.create_task(_auto_subscribe_open_positions())
     asyncio.create_task(_auto_sl_target_worker())
+    asyncio.create_task(_broker_reconcile_worker())
     asyncio.create_task(_model_retrain_scheduler())
     asyncio.create_task(_oi_snapshot_collector())
     asyncio.create_task(_news_refresh_worker())
@@ -2731,7 +3090,7 @@ def set_position_risk(req: SetRiskReq):
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT id, entry_ltp, security_id FROM option_positions WHERE id = ? AND status = 'OPEN'",
+        "SELECT id, entry_ltp, security_id, current_ltp FROM option_positions WHERE id = ? AND status = 'OPEN'",
         (req.position_id,),
     )
     row = cursor.fetchone()
@@ -2740,36 +3099,52 @@ def set_position_risk(req: SetRiskReq):
         raise HTTPException(status_code=404, detail="Position not found or closed")
 
     entry = float(row["entry_ltp"] or 0.0)
+    sec_id = str(row["security_id"] or "")
+    live_ltp, tick_age = _option_quote(sec_id) if sec_id else (None, None)
+    fresh_ltp = live_ltp if _is_fresh_quote(tick_age, 30.0) else None
+    try:
+        db_ltp = float(row["current_ltp"] or 0.0)
+    except (TypeError, ValueError):
+        db_ltp = 0.0
+    reference_ltp = fresh_ltp or (db_ltp if db_ltp > 0 else None)
+
     existing = dict(_POSITION_RISK.get(req.position_id, {}) or {})
+    existing.pop("trailing_sl", None)  # canonical stop lives in "sl" only
+
     if req.sl is not None:
         sl_val = round(float(req.sl), 2)
-        if entry > 0 and sl_val >= entry:
+        if sl_val <= 0:
+            raise HTTPException(status_code=400, detail="SL must be a positive premium")
+        # The stop is one line that may be dragged above entry to lock profit; the
+        # only hard rule is that it must stay below the current premium, otherwise
+        # it is already hit and would exit the position instantly.
+        if reference_ltp is None:
+            if entry > 0 and sl_val >= entry:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"No live premium for this contract yet, so a profit lock at {sl_val} "
+                        f"cannot be validated. Wait for a live price or keep SL below entry ({entry})."
+                    ),
+                )
+        elif sl_val >= float(reference_ltp):
             raise HTTPException(
                 status_code=400,
-                detail=f"SL ({sl_val}) must be below entry ({entry})",
+                detail=f"SL ({sl_val}) must be below the current premium ({round(float(reference_ltp), 2)})",
             )
-        # Allow SL up to ~1% under entry
-        if entry > 0 and sl_val > entry * 0.99:
-            raise HTTPException(
-                status_code=400,
-                detail=f"SL too tight vs entry {entry} — leave at least ~1% room",
-            )
+
         existing["sl"] = sl_val
-        existing["trailing_sl"] = sl_val
-        # Reset trail high so the worker cannot instantly overwrite a manual SL
-        # with an old peak-based trailing level.
-        live_ltp = None
-        try:
-            sec_id = str(row["security_id"] or "")
-            if sec_id:
-                live_ltp = OPTION_LTP_CACHE.get(sec_id)
-        except Exception:
-            live_ltp = None
-        if live_ltp is not None and float(live_ltp) > 0:
-            existing["trail_high"] = float(live_ltp)
-        else:
-            existing["trail_high"] = entry
         existing["sl_manual"] = True
+        existing["sl_source"] = "manual"
+        existing["sl_updated_at"] = datetime.now(IST).strftime('%Y-%m-%d %H:%M:%S')
+        # Restart the trail from here so the worker cannot immediately overwrite a
+        # manual level using an older peak, and so the first auto step is gentle.
+        existing["trail_high"] = float(reference_ltp) if reference_ltp else entry
+        existing["pending_high"] = 0.0
+        existing["high_streak"] = 0
+        existing["first_step_done"] = False
+        existing["trail_armed"] = sl_val >= entry > 0
+
     if req.target is not None:
         tgt = float(req.target)
         if entry > 0 and tgt <= entry:
@@ -2778,14 +3153,16 @@ def set_position_risk(req: SetRiskReq):
                 detail=f"Target ({tgt}) must be above entry ({entry})",
             )
         existing["target"] = tgt
+
     if "trail_high" not in existing:
         existing["trail_high"] = entry
     _POSITION_RISK[req.position_id] = existing
     _save_position_risk_state()
 
     logger.info(
-        f"Risk set: ID:{req.position_id} | SL:{existing.get('sl')} | "
-        f"TrailSL:{existing.get('trailing_sl')} | Target:{existing.get('target')}"
+        f"Risk set: ID:{req.position_id} | SL:{existing.get('sl')} "
+        f"({existing.get('sl_source')}) | Target:{existing.get('target')} | "
+        f"entry:{entry} | ref LTP:{reference_ltp}"
     )
     return {"position_id": req.position_id, "risk": existing}
 
@@ -2804,11 +3181,44 @@ def risk_status():
     """Return current risk management state."""
     _refresh_kill_switch_state_for_today()
     payload = _kill_switch_payload()
+
+    # Feed health per managed position — the stop can only work while ticks flow.
+    feed: Dict[str, Any] = {}
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute("SELECT id, security_id FROM option_positions WHERE status = 'OPEN' AND security_id > 0")
+        for r in cur.fetchall():
+            pos_id = int(r["id"])
+            if pos_id not in _POSITION_RISK:
+                continue
+            sec_id = str(r["security_id"])
+            ltp, age = _option_quote(sec_id)
+            feed[str(pos_id)] = {
+                "security_id": sec_id,
+                "ltp": ltp,
+                "tick_age_seconds": None if age is None else round(age, 2),
+                "subscribed": sec_id in _oc_subscribed_ids,
+                "fresh": _is_fresh_quote(age),
+                "exit_in_flight": _exit_in_flight(pos_id),
+            }
+        conn.close()
+    except Exception as e:
+        logger.debug(f"risk-status feed snapshot skipped: {e}")
+
     payload.update({
         "trailing_sl_pct": _TRAILING_SL_PCT,
+        "trail_arm_pct": _TRAIL_ARM_PCT,
+        "trail_arm_abs": _TRAIL_ARM_ABS,
+        "trail_buffer_pct": _TRAIL_BUFFER_PCT,
+        "trail_confirm_ticks": _TRAIL_CONFIRM_TICKS,
+        "tick_stale_seconds": _TICK_STALE_SECONDS,
         "time_exit_minutes": _TIME_EXIT_MINUTES,
         "time_exit_dead_zone": _TIME_EXIT_DEAD_ZONE,
         "position_risks": {str(k): v for k, v in _POSITION_RISK.items()},
+        "position_feed": feed,
+        "ws_connected": bool(_dhan_ws and _dhan_ws.is_connected),
     })
     return payload
 
@@ -2829,7 +3239,7 @@ def set_time_exit(req: TimeExitSettingsReq):
 
 
 class TrailSettingsReq(BaseModel):
-    trail_pct: float = 0.50  # 0.0-1.0
+    trail_pct: float = _TRAILING_SL_PCT  # 0.0-1.0
 
 
 @app.post("/api/set-trail-pct")
@@ -4462,18 +4872,7 @@ def enter_position(req: EnterPositionReq):
     logger.info(f"✓ Position ENTERED: {req.option_type} {req.strike} @ {req.entry_ltp} x{req.num_lots} lots (size:{req.lot_size}) | ID:{pos_id}")
 
     # Ensure this position's security_id is subscribed on Dhan WS for live ticks
-    sec_id = str(req.security_id)
-    if sec_id and sec_id != "0" and sec_id not in _oc_subscribed_ids:
-        exc_seg = "NSE_FNO" if req.symbol.upper() in ("NIFTY", "BANKNIFTY") else "BSE_FNO"
-        _oc_sec_id_meta[sec_id] = {"strike": req.strike, "type": req.option_type.upper(), "symbol": req.symbol.upper()}
-        _oc_subscribed_ids.add(sec_id)
-        OPTION_LTP_CACHE[sec_id] = req.entry_ltp  # Seed cache with entry price
-        if _dhan_ws and _dhan_ws.is_connected and _event_loop:
-            asyncio.run_coroutine_threadsafe(
-                _dhan_ws.subscribe_batch_ticker([{"exchange_segment": exc_seg, "security_id": sec_id}]),
-                _event_loop
-            )
-            logger.info(f"  → Auto-subscribed security {sec_id} to WS on entry")
+    _register_entry_contract(req.security_id, req.symbol, req.strike, req.option_type, req.entry_ltp)
 
     # Send Telegram notification for new entry
     if _event_loop:
@@ -4793,17 +5192,7 @@ def confirm_fill(req: ConfirmFillReq):
 
     logger.info(f"✅ confirm-fill: {req.option_type} {req.strike} @ ₹{fill_price} | PosID: {position_id} | Order: {req.order_id}")
 
-    sec_id = str(req.security_id)
-    if sec_id and sec_id != "0" and sec_id not in _oc_subscribed_ids:
-        exc_seg_ws = "NSE_FNO" if req.symbol.upper() in ("NIFTY", "BANKNIFTY") else "BSE_FNO"
-        _oc_sec_id_meta[sec_id] = {"strike": req.strike, "type": req.option_type.upper(), "symbol": req.symbol.upper()}
-        _oc_subscribed_ids.add(sec_id)
-        OPTION_LTP_CACHE[sec_id] = fill_price
-        if _dhan_ws and _dhan_ws.is_connected and _event_loop:
-            asyncio.run_coroutine_threadsafe(
-                _dhan_ws.subscribe_batch_ticker([{"exchange_segment": exc_seg_ws, "security_id": sec_id}]),
-                _event_loop,
-            )
+    _register_entry_contract(req.security_id, req.symbol, req.strike, req.option_type, fill_price)
 
     return {"success": True, "position_id": position_id, "fill_price": fill_price}
 
@@ -4938,17 +5327,7 @@ def place_live_order(req: LiveOrderReq):
         logger.info(f"✅ LIVE TRADED: {req.option_type} {req.strike} @ ₹{fill_price} x{traded_qty} | PosID: {position_id}")
 
         # Subscribe security_id for live WS ticks
-        sec_id = str(req.security_id)
-        if sec_id and sec_id != "0" and sec_id not in _oc_subscribed_ids:
-            exc_seg_ws = "NSE_FNO" if req.symbol.upper() in ("NIFTY", "BANKNIFTY") else "BSE_FNO"
-            _oc_sec_id_meta[sec_id] = {"strike": req.strike, "type": req.option_type.upper(), "symbol": req.symbol.upper()}
-            _oc_subscribed_ids.add(sec_id)
-            OPTION_LTP_CACHE[sec_id] = fill_price
-            if _dhan_ws and _dhan_ws.is_connected and _event_loop:
-                asyncio.run_coroutine_threadsafe(
-                    _dhan_ws.subscribe_batch_ticker([{"exchange_segment": exc_seg_ws, "security_id": sec_id}]),
-                    _event_loop
-                )
+        _register_entry_contract(req.security_id, req.symbol, req.strike, req.option_type, fill_price)
 
         # Telegram notification
         if _event_loop:
@@ -5057,10 +5436,15 @@ def _execute_live_exit_order(
     enforce_mode: bool = True,
     request_tag: Optional[str] = None,
     journal_message: Optional[str] = None,
+    claim: bool = True,
 ):
     """
     Place a SELL order on Dhan → poll until TRADED → close paper position with actual fill price.
     This ensures P&L uses real exit price, not stale LTP.
+
+    Exits are claimed per position so the SL worker, a manual exit click and the
+    kill switch can never submit two SELL orders for the same holding. Pass
+    claim=False when the caller already holds the claim.
     """
 
     if enforce_mode and _TRADING_MODE != "live":
@@ -5068,6 +5452,26 @@ def _execute_live_exit_order(
     if dhan_order_client is None:
         raise HTTPException(status_code=503, detail="Live trading not available")
 
+    if claim and not _claim_exit(int(req.position_id)):
+        logger.warning(f"Exit already in flight for position {req.position_id} — ignoring duplicate")
+        return {
+            "success": False,
+            "order_status": "IN_FLIGHT",
+            "error": "An exit is already being submitted for this position",
+        }
+    try:
+        return _execute_live_exit_order_locked(req, request_tag, journal_message)
+    finally:
+        if claim:
+            _release_exit(int(req.position_id))
+
+
+def _execute_live_exit_order_locked(
+    req: LiveExitReq,
+    request_tag: Optional[str] = None,
+    journal_message: Optional[str] = None,
+):
+    """Exit body — only ever entered while the position's exit claim is held."""
     resolved_request_tag = request_tag or f"exit_{req.position_id}"
 
     # Get position from DB
@@ -5204,7 +5608,7 @@ def _execute_live_exit_order(
         pnl = (exit_price - entry_ltp) * total_lot_size
         cursor.execute("""
             UPDATE option_positions SET status = 'CLOSED', outcome = 'LIVE_EXIT',
-            exit_ltp = ?, exit_time = ?, pnl = ? WHERE id = ?
+            exit_ltp = ?, exit_time = ?, pnl = ? WHERE id = ? AND status = 'OPEN'
         """, (exit_price, now_ist, round(pnl, 2), req.position_id))
         conn.commit()
         conn.close()

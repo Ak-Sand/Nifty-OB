@@ -278,16 +278,20 @@ class DhanWebSocket:
         except Exception as e:
             logger.error(f"Failed to subscribe: {e}")
     
-    async def subscribe_batch_ticker(self, instruments: list):
+    async def subscribe_batch_ticker(self, instruments: list) -> bool:
         """
         Subscribe to ticker (LTP) for multiple instruments at once.
 
         Args:
             instruments: List of dicts with keys 'exchange_segment' (str like "NSE_FNO")
                          and 'security_id' (str).
+
+        Returns:
+            True when the subscribe frame was sent, False otherwise. Callers use
+            this to avoid marking contracts as subscribed after a failed send.
         """
         if not self.is_connected or not instruments:
-            return
+            return False
         request = {
             "RequestCode": 15,
             "InstrumentCount": len(instruments),
@@ -302,8 +306,10 @@ class DhanWebSocket:
                 key = f"{inst['exchange_segment']}:{inst['security_id']}"
                 self.subscriptions[key] = "ticker"
             logger.info(f"Batch subscribed to {len(instruments)} option instruments")
+            return True
         except Exception as e:
             logger.error(f"Batch subscribe failed: {e}")
+            return False
 
     async def unsubscribe_batch_ticker(self, instruments: list):
         """Unsubscribe from ticker for multiple instruments at once."""

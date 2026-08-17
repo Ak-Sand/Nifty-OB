@@ -105,6 +105,10 @@ now_ist = datetime.now(ist).strftime('%Y-%m-%d %H:%M:%S')
 - After any auto-exit (SL / Target / Time), always `continue` in the loop — never fall through to the next condition
 - Gann seed capture uses the first 5-minute index candle close (`candles[0]["close"]`) and breakeven is `seed_price ± ((ATM_CE_5m_close + ATM_PE_5m_close) / 2)`
 - Telegram-only Gann trade alerts use premium-side math only: premium center is `(floor(sqrt(seed)) - 1)^2`, SL is `(sqrt(center) - 2)^2`, and T1/T2/T3 are the first three `(sqrt(center) + n)^2` 360° expansions; do not derive these from index levels
+- There is exactly one stop per position: `_POSITION_RISK[pos_id]["sl"]`. Manual edits, the trailing ratchet, the chart line and the exit check all read and write that one value — never reintroduce a parallel `trailing_sl`
+- The stop may legitimately sit **above** entry (locked profit). The only validation is `0 < sl < current premium`
+- Trailing changes go through `compute_trailed_sl()` and must stay covered by `tests/test_trailing_sl.py` and `tests/test_stop_engine.py`; SL/trailing remains app-managed with no broker-native SL order
+- Never trail or exit from a price without a fresh tick timestamp: seeded entry/fill prices populate `OPTION_LTP_CACHE` only, never `OPTION_TICK_TS`
 
 **DON'T:**
 - Don't rebuild `timezone(timedelta(hours=5, minutes=30))` inside functions — use `IST`
@@ -205,9 +209,11 @@ CSS variables in `:root` — use these, never hardcode hex:
 | `_KILL_SWITCH_CONTEXT` | `Dict[str, Any]` | Trigger metrics used by `/api/risk-status` and hard-stop messaging |
 | `_TRADING_MODE` | `str` | `"paper"` or `"live"` |
 | `OPTION_LTP_CACHE` | `Dict[str, float]` | Live option LTPs from Dhan WS |
+| `OPTION_TICK_TS` | `Dict[str, float]` | Monotonic receipt time per contract; stops require ticks newer than `_TICK_STALE_SECONDS` |
 | `_GANN_PREMIUM_SEC_IDS` | `Dict[str, Set[str]]` | Gann ATM CE/PE security IDs kept subscribed for persisted premium charts |
 | `_GANN_TRADE_ALERTED_KEYS` | `Set[str]` | Same-day de-dupe keys for Telegram-only top-confidence Gann trade alerts |
-| `_POSITION_RISK` | `Dict[int, dict]` | In-memory SL/Target per position |
+| `_POSITION_RISK` | `Dict[int, dict]` | In-memory canonical `sl` (manual **and** trailed) + `target` + trail state per position; never add a second stop key |
+| `_EXIT_CLAIMS` | `Set[int]` | Positions with an exit in flight; guards against duplicate SELL orders |
 | `_dhan_ws` | `DhanWebSocket` | Global Dhan WS reference |
 | `_OI_SNAPSHOTS` | `Dict[str, list]` | OI heatmap snapshots keyed by symbol (max 60 each) |
 | `_LIVE_POSITIONS_CACHE` | `Dict` | Short-lived Dhan broker positions cache used to suppress stale local OPEN rows in live mode |
@@ -238,7 +244,8 @@ All started with `asyncio.create_task()` — do not block the event loop:
 | `_option_subscription_worker` | 0.5s poll | Picks up pending OC subscription requests |
 | `_position_ltp_sync_worker` | Every 2s | Syncs `OPTION_LTP_CACHE` → DB |
 | `_auto_subscribe_open_positions` | Once on startup | Subscribe WS for open positions |
-| `_auto_sl_target_worker` | Every 1s | SL/Target/Time auto-exit loop |
+| `_auto_sl_target_worker` | Every 1s | Calls `_evaluate_managed_positions()` — stop / target / time / trailing pass |
+| `_broker_reconcile_worker` | Every 5s | Dhan position reconcile, kept off the 1s stop loop |
 | `_model_retrain_scheduler` | Daily at 09:00 IST | Auto-retrain XGBoost model |
 | `_oi_snapshot_collector` | Every 5min | OI heatmap data during market hours |
 | `_news_refresh_worker` | Every 10min | News + Telegram digest |

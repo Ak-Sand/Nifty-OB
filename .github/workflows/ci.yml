@@ -48,15 +48,20 @@ jobs:
           from pathlib import Path
           stub = Path("ci_stubs")
           stub.mkdir(exist_ok=True)
-          (stub / "talib.py").write_text("def __getattr__(name):\n    raise ImportError('talib stub')\n")
-          print("talib stub ready")
+          try:
+              import talib  # noqa: F401 — real wheel installed, keep it
+              print("real talib available, no stub written")
+          except Exception:
+              # Only shadow talib when the wheel is unavailable, otherwise the
+              # stub would hide a working install from the pattern analyzer.
+              (stub / "talib.py").write_text("def __getattr__(name):\n    raise ImportError('talib stub')\n")
+              print("talib stub ready")
           PY
-          echo "${{ github.workspace }}/nifty_3layer_system/ci_stubs" >> "$GITHUB_PATH"
           echo "PYTHONPATH=${{ github.workspace }}/nifty_3layer_system:${{ github.workspace }}/nifty_3layer_system/ci_stubs" >> "$GITHUB_ENV"
 
       - name: Ruff lint (selected packages)
         run: |
-          ruff check integrations/dhan_order_client.py tests --select E9,F63,F7,F82
+          ruff check integrations/dhan_order_client.py webapp/app.py tests --select E9,F63,F7,F82
 
       - name: Unit tests (mocked Dhan)
         run: pytest -q tests
