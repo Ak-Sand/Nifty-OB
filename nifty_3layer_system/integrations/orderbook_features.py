@@ -33,16 +33,18 @@ class OrderBookFeatures:
         """
         self.history_size = history_size
         self._depth_history: deque = deque(maxlen=history_size)
+        self._books: Dict[str, deque] = {}
         self._last_features: Dict = {}
         self._large_order_threshold = 0  # Auto-calibrated
     
-    def update_depth(self, bids: List[Dict], asks: List[Dict]):
+    def update_depth(self, bids: List[Dict], asks: List[Dict], security_id: str = ""):
         """
         Called every time new market depth arrives from WebSocket.
         
         Args:
             bids: [{price, qty, orders}, ...] — up to 20 levels
             asks: [{price, qty, orders}, ...] — up to 20 levels
+            security_id: option/future contract id when known (per-book store)
         """
         snapshot = {
             'timestamp': datetime.now(),
@@ -50,6 +52,13 @@ class OrderBookFeatures:
             'asks': asks[:20] if asks else [],
         }
         self._depth_history.append(snapshot)
+        sid = str(security_id or "").strip()
+        if sid and sid != "0":
+            book = self._books.get(sid)
+            if book is None:
+                book = deque(maxlen=self.history_size)
+                self._books[sid] = book
+            book.append(snapshot)
         
         # Auto-calibrate large order threshold
         if len(self._depth_history) >= 10:
@@ -168,6 +177,17 @@ class OrderBookFeatures:
             'ob_depth_momentum': 0,
         }
     
+    def book_history(self, security_id: str) -> List[Dict]:
+        """Recent depth snapshots for one contract, oldest first."""
+        sid = str(security_id or "").strip()
+        if not sid:
+            return []
+        return list(self._books.get(sid) or [])
+
+    def latest_book(self, security_id: str) -> Optional[Dict]:
+        hist = self.book_history(security_id)
+        return hist[-1] if hist else None
+
     @property
     def has_data(self) -> bool:
         """Whether we have enough depth data to compute meaningful features."""

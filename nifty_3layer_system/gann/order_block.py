@@ -33,6 +33,9 @@ ATR_MULTIPLIER = 1.5          # strategy: impulse must be > 1.5× ATR at formati
 CHART_ATR_MULTIPLIER = 1.0    # chart: show meaningful OBs (rolling ATR)
 MAX_OBS = 10                  # keep only the last N active OBs for strategy
 HUGE_STRENGTH = 2.0           # label flag for very strong impulses
+AT_LEVEL_MAX = 3.0            # within this many index pts = "at" the level
+BUY_BUFFER = 5.0              # need at least this many pts away for act-now BUY
+CHOP_RANGE_MAX = 12.0         # support-to-resistance width = chop box
 MAX_CHART_OBS = 14
 NEAR_SPOT_PCT = 1.25          # prefer OBs within this % of spot on chart
 STRIKE_ROUND = 100
@@ -480,19 +483,21 @@ def _resolve_scalp_bias(
         pcr = float(pcr) if pcr is not None else None
     except Exception:
         pcr = None
+    # OI is a weak vote only — Nifty often has structurally more CE OI.
+    # A -3 here used to lock BUY_PE even while calls were paying.
     if total_ce > 0 and total_pe > 0:
         if total_ce > total_pe * 1.05:
-            score -= 3
-            reasons.append("CE OI > PE OI (resistance / downside lean)")
+            score -= 1
+            reasons.append("CE OI > PE OI (weak call-writer lean)")
         elif total_pe > total_ce * 1.05:
-            score += 3
-            reasons.append("PE OI > CE OI (support / upside lean)")
+            score += 1
+            reasons.append("PE OI > CE OI (weak put-writer lean)")
     elif pcr is not None:
         if pcr < 0.95:
-            score -= 3
+            score -= 1
             reasons.append(f"PCR {pcr:.2f} CE-heavy")
         elif pcr > 1.10:
-            score += 3
+            score += 1
             reasons.append(f"PCR {pcr:.2f} PE-heavy")
 
     # Premium momentum vs session seed (BE capture)
@@ -581,11 +586,87 @@ def _resolve_scalp_bias(
         score -= 1
         reasons.append("nearby OB OI leans DOWN")
 
+    # Live tape dominates stale OI. Dying PE vs expanding CE is not a PE day.
+    if pe_short is not None and ce_short is not None:
+        if ce_short >= 4 and pe_short <= -3:
+            score += 4
+            reasons.append(f"CE tape {ce_short:+.1f}% vs PE {pe_short:+.1f}% — override OI")
+        elif pe_short >= 4 and ce_short <= -3:
+            score -= 4
+            reasons.append(f"PE tape {pe_short:+.1f}% vs CE {ce_short:+.1f}% — override OI")
+    if ce_mom is not None and pe_mom is not None:
+        if ce_mom >= 3 and pe_mom <= -10:
+            score += 3
+            reasons.append("PE session crush vs CE bid")
+        elif pe_mom >= 3 and ce_mom <= -10:
+            score -= 3
+            reasons.append("CE session crush vs PE bid")
+
+    if m.get("is_expiry_day"):
+        if pe_short is not None and pe_short <= -8 and (ce_short or 0) >= 0:
+            score = max(score, 2)
+            reasons.append("expiry: PE crushing — do not buy PE")
+        elif ce_short is not None and ce_short <= -8 and (pe_short or 0) >= 0:
+            score = min(score, -2)
+            reasons.append("expiry: CE crushing — do not buy CE")
+
     if score <= -2:
         return "DOWN", "; ".join(reasons) or "bearish regime"
     if score >= 2:
         return "UP", "; ".join(reasons) or "bullish regime"
     return "MIXED", "; ".join(reasons) or "mixed regime"
+
+
+def _primary_bias_reason(bias_why: str) -> str:
+    text = str(bias_why or "").strip()
+    if not text:
+        return "Mixed regime"
+    for sep in ("; ", ". ", ";"):
+        if sep in text:
+            return text.split(sep, 1)[0].strip()
+    return text
+
+
+def _level_distance(level: Optional[Dict[str, Any]]) -> float:
+    if not level:
+        return 999.0
+    return float(level.get("distance") or 999)
+
+
+def _tight_chop_range(
+    support: Optional[Dict[str, Any]],
+    resistance: Optional[Dict[str, Any]],
+) -> bool:
+    if not support or not resistance:
+        return False
+    width = abs(float(resistance.get("price") or 0) - float(support.get("price") or 0))
+    return 0 < width <= CHOP_RANGE_MAX
+
+
+def _premium_chop_from_market(market: Dict[str, Any]) -> bool:
+    m = market or {}
+    try:
+        ce = abs(float(m.get("ce_short_chg_pct"))) if m.get("ce_short_chg_pct") is not None else 0.0
+        pe = abs(float(m.get("pe_short_chg_pct"))) if m.get("pe_short_chg_pct") is not None else 0.0
+    except (TypeError, ValueError):
+        return False
+    return ce >= 2.0 and pe >= 2.0
+
+
+def _short_premium_moves(market: Dict[str, Any]) -> tuple:
+    m = market or {}
+    ce_short = pe_short = None
+    try:
+        if m.get("pe_short_chg_pct") is not None:
+            pe_short = float(m.get("pe_short_chg_pct"))
+    except (TypeError, ValueError):
+        pe_short = None
+    try:
+        if m.get("ce_short_chg_pct") is not None:
+            ce_short = float(m.get("ce_short_chg_pct"))
+    except (TypeError, ValueError):
+        ce_short = None
+    return ce_short, pe_short
 
 
 def build_trade_decision(
@@ -701,7 +782,7 @@ def build_trade_decision(
         row = {
             "price": round(px, 0),
             "distance": round(dist, 0),
-            "source": f"Gann {lvl.get('angle', '')}",
+            "source": str(lvl.get("source") or f"Gann {lvl.get('angle', '')}"),
         }
         if px <= spot:
             supports.append(row)
@@ -852,18 +933,63 @@ def build_trade_decision(
     def _near(level: Optional[Dict[str, Any]], limit: float) -> bool:
         return bool(level and float(level.get("distance") or 999) <= limit)
 
-    # Act now: bias + nearby level
+    ce_short_m, pe_short_m = _short_premium_moves(market)
+    premium_chop = _premium_chop_from_market(market)
+    chop_box = _tight_chop_range(support, resistance) and premium_chop
+
+    def _prepare_pe_at_level(plan, lvl: float, src: str, reason: str):
+        return emit(
+            action="PREPARE_PE",
+            label=f"BUY {side_label(plan, 'PE')} ON CONFIRM",
+            bias="DOWN",
+            confidence="LOW",
+            headline=f"Do not enter yet — {reason} at {lvl:.0f} ({src})",
+            why=f"{_primary_bias_reason(bias_why)}. {reason}.",
+            next=f"Wait for rejection below {lvl:.0f}, then {_format_premium_next(plan)}",
+            avoid="Do not chase CE into call-writer heaviness.",
+            support=support,
+            resistance=resistance,
+            plan=plan,
+            t1=PREMIUM_T1,
+            t2=PREMIUM_T2,
+        )
+
+    def _prepare_ce_at_level(plan, lvl: float, src: str, reason: str):
+        return emit(
+            action="PREPARE_CE",
+            label=f"BUY {side_label(plan, 'CE')} ON CONFIRM",
+            bias="UP",
+            confidence="LOW",
+            headline=f"Do not enter yet — {reason} at {lvl:.0f} ({src})",
+            why=f"{_primary_bias_reason(bias_why)}. {reason}.",
+            next=f"Wait for hold above {lvl:.0f}, then {_format_premium_next(plan)}",
+            avoid="Do not buy PE into put-writer heaviness.",
+            support=support,
+            resistance=resistance,
+            plan=plan,
+            t1=PREMIUM_T1,
+            t2=PREMIUM_T2,
+        )
+
+    # Act now: bias + nearby level (requires location buffer, not just tagging VWAP)
     if inventory_bias == "UP" and ce_ltp > 0 and (_near(support, NOW_INDEX_MAX) or (be_dn > 0 and spot >= be_dn and spot - be_dn <= NOW_INDEX_MAX)):
         lvl = support["price"] if support else round(be_dn, 0)
         src = support["source"] if support else "BE-"
         plan = plan_ce()
+        if chop_box:
+            return _prepare_ce_at_level(plan, lvl, src, "inside tight chop range")
+        dist = _level_distance(support)
+        if dist <= AT_LEVEL_MAX:
+            return _prepare_ce_at_level(plan, lvl, src, "at support — wait for hold")
+        if dist < BUY_BUFFER:
+            return _prepare_ce_at_level(plan, lvl, src, "too close to support")
         return emit(
             action="BUY_CE",
             label=f"BUY {side_label(plan, 'CE')}",
             bias="UP",
             confidence="MED",
             headline=f"Scalp {side_label(plan, 'CE')} now - hold above {lvl:.0f} ({src})",
-            why=f"OI/trend lean UP. {bias_why}",
+            why=f"OI/trend lean UP. {_primary_bias_reason(bias_why)}",
             next=_format_premium_next(plan),
             avoid="Do not buy PE into put-writer heaviness.",
             support=support,
@@ -877,13 +1003,20 @@ def build_trade_decision(
         lvl = resistance["price"] if resistance else round(be_up, 0)
         src = resistance["source"] if resistance else "BE+"
         plan = plan_pe()
+        if chop_box:
+            return _prepare_pe_at_level(plan, lvl, src, "inside tight chop range")
+        dist = _level_distance(resistance)
+        if dist <= AT_LEVEL_MAX:
+            return _prepare_pe_at_level(plan, lvl, src, "at resistance — wait for rejection")
+        if dist < BUY_BUFFER:
+            return _prepare_pe_at_level(plan, lvl, src, "too close to resistance")
         return emit(
             action="BUY_PE",
             label=f"BUY {side_label(plan, 'PE')}",
             bias="DOWN",
             confidence="MED",
             headline=f"Scalp {side_label(plan, 'PE')} now - reject below {lvl:.0f} ({src})",
-            why=f"OI/trend lean DOWN. {bias_why}",
+            why=f"OI/trend lean DOWN. {_primary_bias_reason(bias_why)}",
             next=_format_premium_next(plan),
             avoid="Do not chase CE into call-writer heaviness.",
             support=support,
@@ -895,26 +1028,19 @@ def build_trade_decision(
 
     # Bearish continuation / PE expansion — active PE idea, never invent CE bounce
     day_chg_m = None
-    pe_short_m = ce_short_m = None
     try:
         day_chg_m = float(market.get("day_change_pct")) if market.get("day_change_pct") is not None else None
     except Exception:
         day_chg_m = None
-    try:
-        pe_short_m = float(market["pe_short_chg_pct"]) if market.get("pe_short_chg_pct") is not None else None
-    except Exception:
-        pe_short_m = None
-    try:
-        ce_short_m = float(market["ce_short_chg_pct"]) if market.get("ce_short_chg_pct") is not None else None
-    except Exception:
-        ce_short_m = None
     pe_expanding = bool(
         (pe_short_m is not None and pe_short_m >= 5 and (ce_short_m is None or ce_short_m <= 2))
         or (pe_ltp > 0 and ce_ltp > 0 and day_chg_m is not None and day_chg_m <= -0.25 and pe_ltp >= ce_ltp * 0.92)
     )
-    if inventory_bias == "DOWN" and pe_ltp > 0 and (
-        (day_chg_m is not None and day_chg_m <= -0.25) or pe_expanding
-    ):
+    break_below = bool(
+        (support and spot <= float(support.get("price") or 0))
+        or (be_dn > 0 and spot <= be_dn)
+    )
+    if inventory_bias == "DOWN" and pe_ltp > 0 and (pe_expanding or break_below):
         plan = plan_pe()
         # Active buy when PE is expanding now or spot already pressed lower BE / broken support
         active_now = pe_expanding or (be_dn > 0 and spot <= be_dn + NOW_INDEX_MAX) or (
@@ -973,9 +1099,11 @@ def build_trade_decision(
         (ce_short_m is not None and ce_short_m >= 5 and (pe_short_m is None or pe_short_m <= 2))
         or (pe_ltp > 0 and ce_ltp > 0 and day_chg_m is not None and day_chg_m >= 0.25 and ce_ltp >= pe_ltp * 0.92)
     )
-    if inventory_bias == "UP" and ce_ltp > 0 and (
-        (day_chg_m is not None and day_chg_m >= 0.25) or ce_expanding
-    ):
+    break_above = bool(
+        (resistance and spot >= float(resistance.get("price") or 0))
+        or (be_up > 0 and spot >= be_up)
+    )
+    if inventory_bias == "UP" and ce_ltp > 0 and (ce_expanding or break_above):
         plan = plan_ce()
         active_now = ce_expanding or (be_up > 0 and spot >= be_up - NOW_INDEX_MAX) or (
             resistance and float(resistance.get("distance") or 99) <= NOW_INDEX_MAX
@@ -1114,6 +1242,23 @@ def _scalp_premium_plan(
     import math
 
     entry = round(max(ltp, 0.05), 2)
+    expiry_session = False
+    try:
+        if expiry:
+            from datetime import datetime, timedelta, timezone
+            today = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
+            expiry_session = str(expiry)[:10] == today
+    except Exception:
+        expiry_session = False
+
+    # Weekly premiums do not reliably double. Cap T1/T2 to what the option can pay.
+    if expiry_session:
+        t1_pts = min(float(t1_pts), max(6.0, entry * 0.22))
+        t2_pts = min(float(t2_pts), max(12.0, entry * 0.40))
+    else:
+        t1_pts = min(float(t1_pts), max(8.0, entry * 0.40))
+        t2_pts = min(float(t2_pts), max(16.0, entry * 0.70))
+
     t1 = round(entry + t1_pts, 2)
     t2 = round(entry + t2_pts, 2)
 
@@ -1137,17 +1282,22 @@ def _scalp_premium_plan(
     if t2 <= t1:
         t2 = round(entry + t2_pts, 2)
 
-    sl = round(entry - max(5.0, entry * 0.12), 2)
+    sl_gap = max(8.0, entry * (0.22 if expiry_session else 0.18))
+    sl = round(entry - sl_gap, 2)
     try:
         from gann.trade_strategy import premium_center, premium_stop
         center = float(gann_center or 0) or (premium_center(entry) or entry)
         gann_sl = float(gann_stop or 0) or premium_stop(center)
-        if entry * 0.55 <= gann_sl <= entry * 0.92:
+        min_sl = entry - sl_gap
+        if min_sl <= gann_sl < entry:
             sl = round(gann_sl, 2)
     except Exception:
         center = float(gann_center or entry)
 
-    sl = max(0.05, min(sl, entry * 0.95))
+    # Never tighter than ₹8 on premiums above ₹12 — 5-pt stops were noise-stopped.
+    if entry > 12:
+        sl = min(sl, round(entry - 8.0, 2))
+    sl = max(0.05, min(sl, entry * 0.92))
     strike = float(strike or atm or 0)
     return {
         "side": side.upper(),

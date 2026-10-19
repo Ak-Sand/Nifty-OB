@@ -28,8 +28,8 @@ DEFAULT_WEIGHTS: Dict[str, Any] = {
     "avg_pnl": 0.0,
     "now_index_max": 25.0,
     "scalp_index_max": 55.0,
-    "premium_t1": 20.0,
-    "premium_t2": 50.0,
+    "premium_t1": 12.0,
+    "premium_t2": 28.0,
     "min_confidence_boost": 0.0,
     "prefer_itm": False,
     "by_side": {
@@ -40,18 +40,16 @@ DEFAULT_WEIGHTS: Dict[str, Any] = {
 }
 
 # Index-aware scalp targets (premium points) + nearby index windows.
-# NIFTY keeps the original +20/+50 plan; SENSEX/BANKNIFTY use tighter premium
-# captures because those option premiums typically move with smaller rupee swings
-# for the same style of scalp.
+# T1/T2 are *reachable* weekly captures, not a double-the-premium fantasy.
 SYMBOL_SCALP_PROFILES: Dict[str, Dict[str, Any]] = {
     "NIFTY": {
-        "premium_t1": 20.0,
-        "premium_t2": 50.0,
+        "premium_t1": 12.0,
+        "premium_t2": 28.0,
         "now_index_max": 25.0,
         "scalp_index_max": 55.0,
         "premium_ltp_min": 20.0,
         "premium_ltp_max": 150.0,
-        "label": "20-50",
+        "label": "12-28",
     },
     "SENSEX": {
         "premium_t1": 12.0,
@@ -191,6 +189,39 @@ def init_scalp_offer_journal() -> None:
             "CREATE INDEX IF NOT EXISTS idx_scalp_offer_open "
             "ON scalp_offer_journal(status, symbol, option_side, strike)"
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trade_intelligence_journal (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT NOT NULL,
+                trade_date TEXT NOT NULL,
+                event_key TEXT NOT NULL,
+                lifecycle TEXT NOT NULL,
+                option_side TEXT,
+                strike REAL,
+                session TEXT,
+                confidence_pct REAL,
+                confluence_score INTEGER,
+                position_id INTEGER,
+                decision_json TEXT NOT NULL,
+                outcome TEXT,
+                exit_ltp REAL,
+                pnl_points REAL,
+                mfe_points REAL,
+                mae_points REAL,
+                created_at TEXT NOT NULL,
+                closed_at TEXT
+            )
+            """
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_trade_intelligence_event "
+            "ON trade_intelligence_journal(trade_date, event_key)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_trade_intelligence_lifecycle "
+            "ON trade_intelligence_journal(symbol, lifecycle, trade_date)"
+        )
         conn.commit()
 
 
@@ -275,6 +306,163 @@ def journal_scalp_offer(symbol: str, decision: Dict[str, Any], expiry: Optional[
         return None
 
 
+def journal_intelligence_event(
+    symbol: str,
+    decision: Dict[str, Any],
+    position_id: Optional[int] = None,
+) -> Optional[int]:
+    """Persist the explainable lifecycle at most once per state/side/minute.
+
+    The full metric snapshot is stored for offline calibration; this function
+    never changes live thresholds.
+    """
+    intelligence = (decision or {}).get("trade_intelligence") or {}
+    lifecycle = str(intelligence.get("lifecycle") or "").upper()
+    if lifecycle not in ("DATA_STALE", "NO_TRADE", "INVALIDATED", "PREPARE", "ENTER", "HOLD", "EXIT"):
+        return None
+    plan = (decision or {}).get("premium_plan") or {}
+    side = str(plan.get("side") or "").upper()
+    if side not in ("CE", "PE"):
+        side = "CE" if "CE" in str(decision.get("action") or "") else "PE" if "PE" in str(decision.get("action") or "") else ""
+    strike = float(plan.get("strike") or 0) or None
+    now = datetime.now(IST)
+    trade_date = now.strftime("%Y-%m-%d")
+    slot = now.hour * 60 + now.minute
+    event_key = f"{symbol.upper()}|{lifecycle}|{side or 'NONE'}|{int(strike or 0)}|{slot}"
+    session = str((intelligence.get("session") or {}).get("name") or "")
+
+    try:
+        init_scalp_offer_journal()
+        with _connect() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO trade_intelligence_journal (
+                    symbol, trade_date, event_key, lifecycle, option_side, strike,
+                    session, confidence_pct, confluence_score, position_id,
+                    decision_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    symbol.upper(),
+                    trade_date,
+                    event_key,
+                    lifecycle,
+                    side or None,
+                    strike,
+                    session,
+                    float(intelligence.get("confidence_pct") or 0),
+                    int(intelligence.get("confluence_score") or 0),
+                    position_id,
+                    json.dumps(decision, default=str),
+                    now.strftime("%Y-%m-%d %H:%M:%S"),
+                ),
+            )
+            if lifecycle == "INVALIDATED" and side in ("CE", "PE"):
+                # The action side is the invalidated old thesis here.
+                conn.execute(
+                    """
+                    UPDATE scalp_offer_journal
+                    SET status = 'INVALIDATED', outcome = 'THESIS_INVALIDATED',
+                        closed_at = ?
+                    WHERE status = 'OPEN' AND symbol = ? AND option_side = ?
+                    """,
+                    (now.strftime("%Y-%m-%d %H:%M:%S"), symbol.upper(), side),
+                )
+            conn.commit()
+            return int(cur.lastrowid or 0) or None
+    except Exception as e:
+        logger.debug(f"trade intelligence journal failed: {e}")
+        return None
+
+
+def recently_stopped_out(
+    symbol: str,
+    side: str,
+    strike: float,
+    minutes: int = 45,
+) -> bool:
+    """True if this strike+side was stopped out (or live-SL'd) within `minutes`."""
+    sym = str(symbol or "").upper()
+    side = str(side or "").upper()
+    try:
+        strike = float(strike or 0)
+    except (TypeError, ValueError):
+        return False
+    if not sym or side not in ("CE", "PE") or strike <= 0:
+        return False
+    try:
+        init_scalp_offer_journal()
+        since = (datetime.now(IST) - timedelta(minutes=int(minutes))).strftime("%Y-%m-%d %H:%M:%S")
+        with _connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id FROM scalp_offer_journal
+                WHERE symbol = ? AND option_side = ? AND ABS(strike - ?) < 0.1
+                  AND (outcome IN ('SL_HIT', 'LIVE_EXIT') OR hit_sl = 1)
+                  AND COALESCE(closed_at, created_at) >= ?
+                LIMIT 1
+                """,
+                (sym, side, strike, since),
+            ).fetchone()
+            if row:
+                return True
+            row = conn.execute(
+                """
+                SELECT id FROM option_positions
+                WHERE symbol = ? AND option_type = ? AND ABS(strike - ?) < 0.1
+                  AND status = 'CLOSED' AND outcome = 'LIVE_EXIT'
+                  AND COALESCE(pnl, 0) < 0
+                  AND COALESCE(exit_time, entry_time) >= ?
+                LIMIT 1
+                """,
+                (sym, side, strike, since),
+            ).fetchone()
+            return bool(row)
+    except Exception as e:
+        logger.debug(f"sl cooldown lookup failed: {e}")
+        return False
+
+
+def intelligence_calibration(symbol: Optional[str] = None, min_samples: int = 30) -> Dict[str, Any]:
+    """Read-only calibration summary; never applies weights automatically."""
+    init_scalp_offer_journal()
+    where, params = "WHERE lifecycle = 'ENTER' AND outcome IS NOT NULL", []
+    if symbol:
+        where += " AND symbol = ?"
+        params.append(str(symbol).upper())
+    with _connect() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT session, option_side, COUNT(*) n,
+                   SUM(CASE WHEN COALESCE(pnl_points, 0) > 0 THEN 1 ELSE 0 END) wins,
+                   AVG(COALESCE(pnl_points, 0)) avg_pnl
+            FROM trade_intelligence_journal
+            {where}
+            GROUP BY session, option_side
+            """,
+            params,
+        ).fetchall()
+    total = sum(int(row["n"] or 0) for row in rows)
+    return {
+        "samples": total,
+        "ready": total >= int(min_samples),
+        "min_samples": int(min_samples),
+        "auto_tuning": False,
+        "groups": [
+            {
+                "session": row["session"],
+                "side": row["option_side"],
+                "samples": int(row["n"] or 0),
+                "wins": int(row["wins"] or 0),
+                "win_rate": round(int(row["wins"] or 0) / int(row["n"] or 1) * 100.0, 1),
+                "avg_pnl": round(float(row["avg_pnl"] or 0), 2),
+            }
+            for row in rows
+        ],
+    }
+
+
 def link_scalp_outcome(
     *,
     symbol: str,
@@ -308,47 +496,65 @@ def link_scalp_outcome(
                 (sym, side, strike, float(entry_ltp or 0)),
             )
             row = cur.fetchone()
-            if not row:
-                return False
-
-            entry = float(row["entry"] or entry_ltp or 0)
-            t1 = float(row["t1"] or 0)
-            t2 = float(row["t2"] or 0)
-            sl = float(row["sl"] or 0)
             exit_px = float(exit_ltp or 0)
-            hit_t1 = 1 if t1 > 0 and exit_px >= t1 else 0
-            hit_t2 = 1 if t2 > 0 and exit_px >= t2 else 0
-            hit_sl = 1 if sl > 0 and exit_px <= sl else 0
             closed = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
+            linked = False
+            if row:
+                entry = float(row["entry"] or entry_ltp or 0)
+                t1 = float(row["t1"] or 0)
+                t2 = float(row["t2"] or 0)
+                sl = float(row["sl"] or 0)
+                hit_t1 = 1 if t1 > 0 and exit_px >= t1 else 0
+                hit_t2 = 1 if t2 > 0 and exit_px >= t2 else 0
+                hit_sl = 1 if sl > 0 and exit_px <= sl else 0
+                cur.execute(
+                    """
+                    UPDATE scalp_offer_journal SET
+                        status = 'CLOSED', outcome = ?, exit_ltp = ?,
+                        pnl_points = ?, hit_t1 = ?, hit_t2 = ?, hit_sl = ?,
+                        position_id = ?, closed_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        str(outcome or ""), exit_px,
+                        float(pnl_points or (exit_px - entry)),
+                        hit_t1, hit_t2, hit_sl, position_id, closed, int(row["id"]),
+                    ),
+                )
+                linked = True
+
+            # Link the actual close to the nearest lifecycle ENTER as well.  This
+            # is the source for offline confidence/session calibration.
             cur.execute(
                 """
-                UPDATE scalp_offer_journal SET
-                    status = 'CLOSED',
-                    outcome = ?,
-                    exit_ltp = ?,
-                    pnl_points = ?,
-                    hit_t1 = ?,
-                    hit_t2 = ?,
-                    hit_sl = ?,
-                    position_id = ?,
-                    closed_at = ?
-                WHERE id = ?
+                SELECT id FROM trade_intelligence_journal
+                WHERE lifecycle = 'ENTER' AND outcome IS NULL
+                  AND symbol = ? AND option_side = ? AND ABS(COALESCE(strike, 0) - ?) < 0.1
+                ORDER BY CASE WHEN position_id = ? THEN 0 ELSE 1 END, id DESC
+                LIMIT 1
                 """,
-                (
-                    str(outcome or ""),
-                    exit_px,
-                    float(pnl_points or (exit_px - entry)),
-                    hit_t1,
-                    hit_t2,
-                    hit_sl,
-                    position_id,
-                    closed,
-                    int(row["id"]),
-                ),
+                (sym, side, strike, position_id),
             )
+            intelligence_row = cur.fetchone()
+            if intelligence_row:
+                cur.execute(
+                    """
+                    UPDATE trade_intelligence_journal
+                    SET outcome = ?, exit_ltp = ?, pnl_points = ?,
+                        position_id = COALESCE(?, position_id), closed_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        str(outcome or ""), exit_px,
+                        float(pnl_points or (exit_px - float(entry_ltp or 0))),
+                        position_id, closed, int(intelligence_row["id"]),
+                    ),
+                )
+                linked = True
             conn.commit()
-        refresh_adaptive_weights()
-        return True
+        if row:
+            refresh_adaptive_weights()
+        return linked
     except Exception as e:
         logger.debug(f"scalp outcome link failed: {e}")
         return False
@@ -415,7 +621,7 @@ def refresh_adaptive_weights(lookback_days: int = 30) -> Dict[str, Any]:
         t2 = float(profile["premium_t2"])
         prefer_itm = False
         boost = 0.0
-        if sn >= 6:
+        if sn >= 4:
             if s_win >= 0.58 and s_avg > 0:
                 now_max = round(now_max * 1.15, 1)
                 scalp_max = round(scalp_max * 1.10, 1)

@@ -100,6 +100,101 @@ class DhanOrderClient:
             logger.error(f"get_funds error: {e}")
             return {"success": False, "error": str(e), "available_balance": 0}
 
+    # ── Margin Calculator ──
+    def calculate_margin(
+        self,
+        security_id: str,
+        exchange_segment: str = "NSE_FNO",
+        transaction_type: str = "BUY",
+        quantity: int = 1,
+        product_type: str = "INTRADAY",
+        price: float = 0.0,
+        trigger_price: float = 0.0,
+    ) -> Dict[str, Any]:
+        """Call Dhan /v2/margincalculator for required margin on a proposed order."""
+        try:
+            import requests
+
+            self._refresh_client_if_needed()
+            qty = int(quantity or 0)
+            px = float(price or 0)
+            if not security_id or qty <= 0 or px <= 0:
+                return {
+                    "success": False,
+                    "error": "security_id, quantity>0 and price>0 required",
+                    "total_margin": 0,
+                }
+
+            # Margin calculator uses INTRADAY; order placement uses INTRA — map both.
+            prod = str(product_type or "INTRADAY").upper()
+            if prod in ("INTRA", "MIS"):
+                prod = "INTRADAY"
+
+            payload = {
+                "dhanClientId": str(self._client_id),
+                "exchangeSegment": str(exchange_segment or "NSE_FNO").upper(),
+                "transactionType": str(transaction_type or "BUY").upper(),
+                "quantity": qty,
+                "productType": prod,
+                "securityId": str(security_id),
+                "price": px,
+                "triggerPrice": float(trigger_price or 0),
+            }
+            url = f"{self._resolve_base_url()}/margincalculator"
+            resp = requests.post(
+                url,
+                json=payload,
+                headers={
+                    "access-token": self._access_token,
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                timeout=8,
+            )
+            raw = {}
+            try:
+                raw = resp.json() if resp.content else {}
+            except Exception:
+                raw = {"raw_text": (resp.text or "")[:500]}
+
+            # Dhan sometimes returns the fields at top-level, sometimes under data
+            data = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), dict) else raw
+            if not isinstance(data, dict):
+                data = {}
+
+            total = (
+                data.get("totalMargin")
+                or data.get("total_margin")
+                or data.get("requiredMargin")
+                or 0
+            )
+            ok = resp.status_code < 400 and float(total or 0) >= 0 and (
+                raw.get("status") in (None, "success", "Success")
+                or "totalMargin" in data
+                or "total_margin" in data
+            )
+            if not ok and resp.status_code >= 400:
+                return {
+                    "success": False,
+                    "error": str(raw.get("remarks") or raw.get("message") or raw or f"HTTP {resp.status_code}"),
+                    "total_margin": 0,
+                    "raw": raw,
+                }
+            return {
+                "success": True,
+                "total_margin": float(total or 0),
+                "span_margin": float(data.get("spanMargin") or data.get("span_margin") or 0),
+                "exposure_margin": float(data.get("exposureMargin") or data.get("exposure_margin") or 0),
+                "available_balance": float(data.get("availableBalance") or data.get("available_balance") or 0),
+                "brokerage": float(data.get("brokerage") or 0),
+                "leverage": data.get("leverage"),
+                "insufficient_balance": float(data.get("insufficientBalance") or 0),
+                "raw": raw,
+            }
+        except Exception as e:
+            logger.error(f"calculate_margin error: {e}")
+            return {"success": False, "error": str(e), "total_margin": 0}
+
     # ── Place Order ──
     def place_order(
         self,

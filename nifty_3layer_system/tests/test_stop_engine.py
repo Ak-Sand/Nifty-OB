@@ -72,7 +72,8 @@ def test_stale_db_price_alone_never_triggers_an_exit(app_module, engine, open_po
     assert engine() == []
 
 
-def test_a_favourable_run_ratchets_the_stop_up_without_exiting(app_module, engine, open_position):
+def test_a_favourable_run_ratchets_the_stop_up_without_exiting(app_module, engine, open_position, monkeypatch):
+    monkeypatch.setattr(app_module, "_TRAILING_SL_PCT", 0.25)
     pos_id = open_position(entry_ltp=100.0, security_id=7005)
     app_module._POSITION_RISK[pos_id] = {"sl": 88.0, "trail_high": 100.0}
 
@@ -87,8 +88,9 @@ def test_a_favourable_run_ratchets_the_stop_up_without_exiting(app_module, engin
     assert risk["trail_armed"] is True
 
 
-def test_the_first_trail_does_not_stop_out_a_normal_pullback(app_module, engine, open_position):
+def test_the_first_trail_does_not_stop_out_a_normal_pullback(app_module, engine, open_position, monkeypatch):
     """The reported failure: price runs up, pulls back normally, must stay open."""
+    monkeypatch.setattr(app_module, "_TRAILING_SL_PCT", 0.25)
     pos_id = open_position(entry_ltp=100.0, security_id=7006)
     app_module._POSITION_RISK[pos_id] = {"sl": 88.0, "trail_high": 100.0}
 
@@ -115,14 +117,15 @@ def test_a_single_spike_and_immediate_reversal_does_not_stop_out(app_module, eng
     assert app_module._POSITION_RISK[pos_id]["sl"] == 88.0
 
 
-def test_target_exit_still_works(app_module, engine, open_position):
+def test_target_hit_is_advisory_only(app_module, engine, open_position):
     pos_id = open_position(entry_ltp=100.0, security_id=7008)
     app_module._POSITION_RISK[pos_id] = {"sl": 88.0, "target": 150.0, "trail_high": 100.0}
     app_module._record_option_tick("7008", 151.0)
 
     exits = engine()
 
-    assert len(exits) == 1 and exits[0]["outcome"] == "TARGET_HIT"
+    assert exits == []
+    assert app_module._POSITION_RISK[pos_id]["exit_advisory"] == "TARGET_HIT"
 
 
 def test_position_with_an_exit_in_flight_is_skipped(app_module, engine, open_position):
@@ -135,6 +138,23 @@ def test_position_with_an_exit_in_flight_is_skipped(app_module, engine, open_pos
         assert engine() == []
     finally:
         app_module._release_exit(pos_id)
+
+
+def test_stale_exit_claim_is_released_so_sl_can_fire(app_module, engine, open_position, monkeypatch):
+    """Hung managed exit must not mute SL forever (pos 304 regression)."""
+    monkeypatch.setattr(app_module, "_EXIT_CLAIM_MAX_SEC", 1.0)
+    pos_id = open_position(entry_ltp=100.0, security_id=7011, lot_size=65)
+    app_module._POSITION_RISK[pos_id] = {"sl": 88.0, "trail_high": 100.0}
+    app_module._record_option_tick("7011", 80.0)
+    assert app_module._claim_exit(pos_id) is True
+    # Pretend claim has been held for a long time
+    app_module._EXIT_CLAIM_TS[pos_id] = time.monotonic() - 120.0
+
+    exits = engine()
+
+    assert len(exits) == 1
+    assert exits[0]["outcome"] == "SL_HIT"
+    assert app_module._exit_in_flight(pos_id) is False
 
 
 def test_manual_profit_lock_is_honoured_as_the_active_stop(app_module, engine, open_position):

@@ -95,6 +95,20 @@ class DhanWebSocket:
         self.on_error_callback: Optional[Callable[[str], None]] = None
         
         logger.info("Dhan WebSocket client initialized")
+
+    @staticmethod
+    def _exchange_string(exchange_segment: ExchangeSegment) -> str:
+        exchange_map = {
+            0: "IDX_I",
+            1: "NSE_EQ",
+            2: "NSE_FNO",
+            3: "NSE_CURRENCY",
+            4: "BSE_EQ",
+            5: "MCX_COMM",
+            7: "BSE_CURRENCY",
+            8: "BSE_FNO",
+        }
+        return exchange_map.get(exchange_segment.value, "IDX_I")
     
     async def connect(self):
         """Establish WebSocket connection with retry logic"""
@@ -164,17 +178,7 @@ class DhanWebSocket:
         subscription_code = 15  # Ticker data
         
         # Map exchange segment to string format expected by Dhan v2 API
-        exchange_map = {
-            0: "IDX_I",      # Index
-            1: "NSE_EQ",     # NSE Cash
-            2: "NSE_FNO",    # NSE F&O
-            3: "NSE_CURRENCY",
-            4: "BSE_EQ",
-            5: "MCX_COMM",
-            7: "BSE_CURRENCY",
-            8: "BSE_FNO"
-        }
-        actual_exchange = exchange_map.get(exchange_segment.value, "IDX_I")
+        actual_exchange = self._exchange_string(exchange_segment)
         
         request = {
             "RequestCode": subscription_code,
@@ -255,15 +259,15 @@ class DhanWebSocket:
             logger.error("WebSocket not connected")
             return
         
-        subscription_code = 19  # Market depth
+        subscription_code = 19  # Market depth (v1-style; v2 prefers Full=21)
+        actual_exchange = self._exchange_string(exchange_segment)
         
         request = {
             "RequestCode": subscription_code,
             "InstrumentCount": 1,
             "InstrumentList": [{
-                "ExchangeSegment": exchange_segment.value,
-                "SecurityId": security_id,
-                "InstrumentType": instrument_type.value
+                "ExchangeSegment": actual_exchange,
+                "SecurityId": str(security_id),
             }]
         }
         
@@ -277,6 +281,33 @@ class DhanWebSocket:
             
         except Exception as e:
             logger.error(f"Failed to subscribe: {e}")
+
+    async def subscribe_full(
+        self,
+        security_id: str,
+        exchange_segment: ExchangeSegment,
+        instrument_type: InstrumentType = InstrumentType.FUTIDX,
+    ):
+        """Subscribe to Full packet (v2): LTP + 5-level book in binary feed."""
+        if not self.is_connected:
+            logger.error("WebSocket not connected")
+            return
+        actual_exchange = self._exchange_string(exchange_segment)
+        request = {
+            "RequestCode": 21,
+            "InstrumentCount": 1,
+            "InstrumentList": [{
+                "ExchangeSegment": actual_exchange,
+                "SecurityId": str(security_id),
+            }],
+        }
+        try:
+            await self.websocket.send(json.dumps(request))
+            key = f"{exchange_segment.value}:{security_id}"
+            self.subscriptions[key] = "full"
+            logger.info(f"Subscribed to full feed: {security_id} ({exchange_segment.name})")
+        except Exception as e:
+            logger.error(f"Failed to subscribe full: {e}")
     
     async def subscribe_batch_ticker(self, instruments: list) -> bool:
         """
@@ -435,9 +466,107 @@ class DhanWebSocket:
         except Exception as e:
             logger.error(f"Error parsing message: {e}")
     
+    def _depth_from_rows(self, sec_id: str, exchange_segment: int, depth_rows: List[Dict]) -> MarketDepth:
+        bids = []
+        asks = []
+        for row in depth_rows or []:
+            bpx = float(row.get("bid_price") or row.get("price_bid") or 0)
+            bqty = int(row.get("bid_quantity") or row.get("qty") or 0)
+            bord = int(row.get("bid_orders") or row.get("orders") or 0)
+            apx = float(row.get("ask_price") or row.get("price_ask") or 0)
+            aqty = int(row.get("ask_quantity") or 0)
+            aord = int(row.get("ask_orders") or 0)
+            if bpx > 0 and bqty > 0:
+                bids.append({"price": bpx, "qty": bqty, "orders": bord})
+            if apx > 0 and aqty > 0:
+                asks.append({"price": apx, "qty": aqty, "orders": aord})
+        bids.sort(key=lambda r: -r["price"])
+        asks.sort(key=lambda r: r["price"])
+        return MarketDepth(
+            security_id=str(sec_id),
+            exchange_segment=exchange_segment,
+            bids=bids,
+            asks=asks,
+            timestamp=datetime.now(),
+        )
+
+    def _parse_depth_packet(self, data: bytes) -> Optional[MarketDepth]:
+        """Parse 5-level depth from binary msg types 3 (depth) or 8 (full)."""
+        import struct
+
+        if len(data) < 112:
+            return None
+        header = struct.unpack("<BHBIf", data[0:12])
+        exchange_segment = header[2]
+        sec_id = str(header[3])
+        depth_binary = data[12:112]
+        packet_format = "<IIHHff"
+        packet_size = struct.calcsize(packet_format)
+        rows = []
+        for i in range(5):
+            start = i * packet_size
+            end = start + packet_size
+            if end > len(depth_binary):
+                break
+            pkt = struct.unpack(packet_format, depth_binary[start:end])
+            rows.append({
+                "bid_quantity": pkt[0],
+                "ask_quantity": pkt[1],
+                "bid_orders": pkt[2],
+                "ask_orders": pkt[3],
+                "bid_price": pkt[4],
+                "ask_price": pkt[5],
+            })
+        return self._depth_from_rows(sec_id, exchange_segment, rows)
+
+    def _parse_full_packet(self, data: bytes) -> Optional[MarketDepth]:
+        import struct
+
+        if len(data) < 162:
+            return None
+        unpacked = struct.unpack("<BHBIfHIfIIIIIIffff100s", data[0:162])
+        exchange_segment = unpacked[2]
+        sec_id = str(unpacked[3])
+        ltp = float(unpacked[4])
+        depth_binary = unpacked[18]
+        packet_format = "<IIHHff"
+        packet_size = struct.calcsize(packet_format)
+        rows = []
+        for i in range(5):
+            start = i * packet_size
+            end = start + packet_size
+            if end > len(depth_binary):
+                break
+            pkt = struct.unpack(packet_format, depth_binary[start:end])
+            rows.append({
+                "bid_quantity": pkt[0],
+                "ask_quantity": pkt[1],
+                "bid_orders": pkt[2],
+                "ask_orders": pkt[3],
+                "bid_price": pkt[4],
+                "ask_price": pkt[5],
+            })
+        depth = self._depth_from_rows(sec_id, exchange_segment, rows)
+        if self.on_tick_callback and ltp > 0:
+            tick = TickData(
+                security_id=sec_id,
+                exchange_segment=exchange_segment,
+                ltp=ltp,
+                ltt=None,
+                ltq=int(unpacked[5] or 0) or None,
+                volume=int(unpacked[8] or 0) or None,
+                bid=rows[0]["bid_price"] if rows else None,
+                ask=rows[0]["ask_price"] if rows else None,
+                oi=int(unpacked[11] or 0) or None,
+                oi_change=None,
+                timestamp=datetime.now(),
+            )
+            self.on_tick_callback(tick)
+        return depth
+
     async def _process_binary_message(self, data: bytes):
         """Process binary message from Dhan WebSocket (v2 ticker format)"""
-        if len(data) < 16:
+        if len(data) < 1:
             return
             
         try:
@@ -448,6 +577,8 @@ class DhanWebSocket:
             
             if msg_type == 2:  # Ticker data
                 # Format: <BHBIfI = type(1), ?(2), exchange_seg(1), security_id(4), ltp(4), ?(4) = 16 bytes
+                if len(data) < 16:
+                    return
                 unpacked = struct.unpack('<BHBIfI', data[0:16])
                 exchange_segment = unpacked[2]
                 security_id = unpacked[3]
@@ -469,16 +600,25 @@ class DhanWebSocket:
                 
                 if self.on_tick_callback:
                     self.on_tick_callback(tick)
+
+            elif msg_type == 3:  # 5-level market depth packet
+                depth = self._parse_depth_packet(data)
+                if depth and self.on_depth_callback:
+                    self.on_depth_callback(depth)
+
+            elif msg_type == 8:  # Full packet (LTP + 5-level depth)
+                depth = self._parse_full_packet(data)
+                if depth and self.on_depth_callback:
+                    self.on_depth_callback(depth)
             
             elif msg_type == 4:  # Quote data
-                # More fields available in quote
                 pass
             
             elif msg_type == 50:  # Server disconnection
                 logger.warning("Server disconnection message received")
                 
         except Exception as e:
-            print(f"[WS BINARY ERROR] {e}")
+            logger.debug(f"Binary message parse error: {e}")
     
     def _parse_tick_data(self, data: Dict) -> TickData:
         """Parse ticker data"""

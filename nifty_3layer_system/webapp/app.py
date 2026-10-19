@@ -72,7 +72,19 @@ app.add_middleware(
 )
 
 STATIC_DIR = Path(__file__).parent / "static"
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+class _NoCacheStaticFiles(StaticFiles):
+    """Always revalidate static assets so cockpit CSS/JS updates show after refresh."""
+
+    def file_response(self, *args, **kwargs):
+        resp = super().file_response(*args, **kwargs)
+        resp.headers["Cache-Control"] = "no-cache, must-revalidate"
+        resp.headers["Pragma"] = "no-cache"
+        return resp
+
+
+app.mount("/static", _NoCacheStaticFiles(directory=STATIC_DIR), name="static")
 app.include_router(gann_router, prefix="/api/gann")
 
 
@@ -100,6 +112,12 @@ _dhan_ws: Optional[DhanWebSocket] = None          # global reference to Dhan WS
 _event_loop = None                                 # asyncio event loop reference
 OPTION_LTP_CACHE: Dict[str, float] = {}            # security_id → live LTP
 OPTION_TICK_TS: Dict[str, float] = {}              # security_id → monotonic receipt time
+INDEX_LTP_CACHE: Dict[str, float] = {}             # NIFTY/SENSEX/BANKNIFTY → live index
+INDEX_TICK_TS: Dict[str, float] = {}                # symbol → monotonic receipt time
+_FUTURES_META: Dict[str, Dict[str, Any]] = {}       # symbol → front-month fut contract
+_FUTURES_SEC_TO_SYMBOL: Dict[str, str] = {}         # fut security_id → symbol
+_FUTURES_LTP: Dict[str, float] = {}                 # symbol → live futures LTP
+_FUTURES_TICK_TS: Dict[str, float] = {}             # symbol → monotonic receipt time
 _oc_sec_id_meta: Dict[str, dict] = {}              # security_id → {strike, type, symbol}
 _oc_ws_clients: Set[WebSocket] = set()             # option-stream WS clients
 _oc_subscribed_ids: set = set()                    # currently subscribed option security IDs
@@ -107,6 +125,7 @@ _oc_pending_subscribe: Optional[dict] = None       # pending subscription reques
 _oc_focus_sec_ids_by_symbol: Dict[str, Set[str]] = {}  # symbol -> explicitly pinned MMM strike security IDs
 
 # ── Risk Management State ──
+_KILL_SWITCH_ENABLED: bool = False  # Operator-disabled; SL line remains the close path
 _DAILY_LOSS_LIMIT: float = 5000.0   # Max daily loss allowed (₹) — kill switch triggers after this
 _KILL_SWITCH_ACTIVE: bool = False   # When True, blocks new entries
 _LIVE_REALIZED_LOSS_LIMIT: float = 1000.0
@@ -124,7 +143,7 @@ _HARD_STOP_KILL_REASONS: Set[str] = {
 # the stop arms late, locks only a quarter of the move, and keeps a wide buffer
 # under the last print. Without this the first ratchet lands on top of price and
 # gets tagged on the very next pullback.
-_TRAILING_SL_PCT: float = 0.25     # Once armed, lock 25% of the favorable move
+_TRAILING_SL_PCT: float = 0.0      # 0 = auto-trail off; set via /api/set-trail-pct to re-enable
 _TRAIL_ARM_PCT: float = 0.15       # Need +15% of entry in profit before trailing arms
 _TRAIL_ARM_ABS: float = 8.0        # Or at least ₹8 premium move
 _TRAIL_BUFFER_PCT: float = 0.08    # Keep trail at least 8% below live LTP
@@ -139,6 +158,7 @@ _EXPIRY_CACHE_TTL_SECONDS: int = 4 * 60 * 60
 _TRADING_MODE: str = "paper"        # "paper" or "live"
 _TRADING_MODE_FILE = Path("data/trading_mode.json")
 _POSITION_RISK_FILE = Path("data/position_risk.json")
+_TRADE_LEDGER_LAST_TS: float = 0.0  # throttle Dhan trade-book ingest
 dhan_order_client: Optional["DhanOrderClient"] = None
 try:
     dhan_order_client = DhanOrderClient()
@@ -158,7 +178,10 @@ _POSITION_RISK: Dict[int, dict] = {}
 # Positions with an exit already in flight, so SL / target / manual / kill-switch
 # paths can never submit two SELL orders for the same position.
 _EXIT_CLAIMS: Set[int] = set()
+_EXIT_CLAIM_TS: Dict[int, float] = {}
 _EXIT_CLAIMS_LOCK = threading.Lock()
+# If a managed exit hangs (broker poll), release so the SL line can fire again.
+_EXIT_CLAIM_MAX_SEC: float = float(os.environ.get("EXIT_CLAIM_MAX_SEC", "30") or 30)
 # posId → monotonic time before which a failed exit must not be retried
 _EXIT_RETRY_AFTER: Dict[int, float] = {}
 
@@ -169,17 +192,40 @@ def _claim_exit(pos_id: int) -> bool:
         if pos_id in _EXIT_CLAIMS:
             return False
         _EXIT_CLAIMS.add(pos_id)
+        _EXIT_CLAIM_TS[pos_id] = time.monotonic()
         return True
 
 
 def _release_exit(pos_id: int) -> None:
     with _EXIT_CLAIMS_LOCK:
         _EXIT_CLAIMS.discard(pos_id)
+        _EXIT_CLAIM_TS.pop(pos_id, None)
 
 
 def _exit_in_flight(pos_id: int) -> bool:
     with _EXIT_CLAIMS_LOCK:
         return pos_id in _EXIT_CLAIMS
+
+
+def _release_stale_exit_claims(max_age: Optional[float] = None) -> list:
+    """Force-drop hung exit claims so SL monitoring can resume."""
+    age_lim = float(max_age if max_age is not None else _EXIT_CLAIM_MAX_SEC)
+    now = time.monotonic()
+    released: list = []
+    with _EXIT_CLAIMS_LOCK:
+        for pid, started in list(_EXIT_CLAIM_TS.items()):
+            held = now - float(started or now)
+            if held >= age_lim:
+                _EXIT_CLAIMS.discard(pid)
+                _EXIT_CLAIM_TS.pop(pid, None)
+                released.append((pid, round(held, 1)))
+    for pid, held in released:
+        logger.error(
+            f"Force-released stale exit claim for position {pid} after {held}s "
+            f"— SL engine can fire again"
+        )
+        _EXIT_RETRY_AFTER.pop(pid, None)
+    return released
 
 
 def _record_option_tick(sec_id: str, ltp: float) -> None:
@@ -192,6 +238,53 @@ def _record_option_tick(sec_id: str, ltp: float) -> None:
         return
     OPTION_LTP_CACHE[sec_id] = price
     OPTION_TICK_TS[sec_id] = time.monotonic()
+
+
+def _record_index_tick(symbol: str, ltp: float) -> None:
+    """Store a fresh index print for server-side signal intelligence."""
+    try:
+        price = float(ltp)
+    except (TypeError, ValueError):
+        return
+    symbol = str(symbol or "").upper()
+    if symbol and price > 0:
+        INDEX_LTP_CACHE[symbol] = price
+        INDEX_TICK_TS[symbol] = time.monotonic()
+
+
+def _index_quote(symbol: str) -> tuple:
+    symbol = str(symbol or "").upper()
+    ltp = INDEX_LTP_CACHE.get(symbol)
+    ts = INDEX_TICK_TS.get(symbol)
+    if ltp is None:
+        return None, None
+    age = None if ts is None else max(0.0, time.monotonic() - ts)
+    return float(ltp), age
+
+
+def _futures_context(symbol: str) -> Dict[str, Any]:
+    """Live front-month futures LTP + basis vs index for order-flow mapping."""
+    sym = str(symbol or "").upper()
+    meta = _FUTURES_META.get(sym) or {}
+    fut_ltp = _FUTURES_LTP.get(sym)
+    index_ltp = INDEX_LTP_CACHE.get(sym)
+    fut_ts = _FUTURES_TICK_TS.get(sym)
+    basis = None
+    if fut_ltp is not None and index_ltp is not None:
+        basis = round(float(fut_ltp) - float(index_ltp), 2)
+    age = None if fut_ts is None else max(0.0, time.monotonic() - fut_ts)
+    sec_id = str(meta.get("security_id") or "")
+    return {
+        "available": bool(sec_id),
+        "security_id": sec_id,
+        "fut_ltp": round(float(fut_ltp), 2) if fut_ltp is not None else None,
+        "index_ltp": round(float(index_ltp), 2) if index_ltp is not None else None,
+        "basis": basis,
+        "age_seconds": age,
+        "trading_symbol": meta.get("trading_symbol"),
+        "expiry": meta.get("expiry"),
+        "exchange_segment": meta.get("exchange_segment"),
+    }
 
 
 def _option_quote(sec_id: str) -> tuple:
@@ -395,6 +488,8 @@ _GANN_SEEDS: Dict[str, Dict] = {}      # {"NIFTY": {"price": 23843.0, "date": "2
 _GANN_BREAKEVEN: Dict[str, Dict] = {}  # {"NIFTY": {"atm_strike": 23800, "ce_ltp": 120.0, ...}}
 _GANN_PREMIUM_SEC_IDS: Dict[str, Set[str]] = {}  # symbol -> ATM CE/PE security IDs kept subscribed for chart persistence
 _GANN_TRADE_ALERTED_KEYS: Set[str] = set()  # same-day de-dupe keys for Telegram-only Gann trade alerts
+_COCKPIT_TELEGRAM_LAST: Dict[str, Dict[str, Any]] = {}  # symbol → {key, ts}
+
 
 # ── Lot size lookup from Dhan security master ──
 _LOT_SIZE_MAP: Dict[str, int] = {}  # security_id (str) → lot_size
@@ -409,9 +504,10 @@ def _requested_trade_mode(mode: Optional[str] = None) -> str:
 
 
 def _default_symbol_lot_size(symbol: str) -> int:
+    # Keep in sync with gann.cockpit_view.LOT_SIZES (exchange current lots).
     return {
-        "NIFTY": 75,
-        "BANKNIFTY": 30,
+        "NIFTY": 65,
+        "BANKNIFTY": 15,
         "SENSEX": 20,
     }.get((symbol or "").upper(), 1)
 
@@ -530,6 +626,36 @@ def _instrument_lookup():
 SECURITY_ID_TO_SYMBOL = _instrument_lookup()
 
 
+async def _subscribe_index_futures(ws: DhanWebSocket) -> None:
+    """Subscribe ticker + 20-level depth for front-month index futures."""
+    global _FUTURES_META, _FUTURES_SEC_TO_SYMBOL
+    try:
+        from integrations.futures_resolver import warm_cache
+
+        seg_map = {
+            "NSE_FNO": ExchangeSegment.NSE_FNO,
+            "BSE_FNO": ExchangeSegment.BSE_FNO,
+        }
+        for sym, fut in warm_cache(["NIFTY", "SENSEX", "BANKNIFTY"]).items():
+            sec_id = str(fut.get("security_id") or "")
+            if not sec_id or sec_id == "0":
+                continue
+            _FUTURES_META[sym] = fut
+            _FUTURES_SEC_TO_SYMBOL[sec_id] = sym
+            exc = seg_map.get(str(fut.get("exchange_segment") or "NSE_FNO"), ExchangeSegment.NSE_FNO)
+            try:
+                await ws.subscribe_full(
+                    security_id=sec_id,
+                    exchange_segment=exc,
+                    instrument_type=InstrumentType.FUTIDX,
+                )
+                logger.info(f"✓ Subscribed futures full feed: {sym} {fut.get('trading_symbol')} ({sec_id})")
+            except Exception as sub_err:
+                logger.warning(f"Futures subscribe failed for {sym}: {sub_err}")
+    except Exception as e:
+        logger.warning(f"Index futures setup skipped: {e}")
+
+
 async def _start_dhan_stream():
     """Connect to Dhan WebSocket with auto-reconnect on disconnect/error."""
     global _dhan_ws
@@ -537,6 +663,20 @@ async def _start_dhan_stream():
 
     def on_tick(tick: TickData):
         sec_id = str(tick.security_id)
+
+        # CVD-lite: signed LTQ from LTP vs bid/ask (futures + options + index)
+        try:
+            from gann import cvd_lite
+            cvd_lite.ingest_tick(
+                security_id=sec_id,
+                symbol=SECURITY_ID_TO_SYMBOL.get(sec_id) or _FUTURES_SEC_TO_SYMBOL.get(sec_id) or "",
+                ltp=float(tick.ltp or 0),
+                ltq=float(tick.ltq or 0),
+                bid=float(tick.bid or 0),
+                ask=float(tick.ask or 0),
+            )
+        except Exception:
+            pass
 
         # ── Option contract ticks ──
         if sec_id in _oc_sec_id_meta:
@@ -551,6 +691,18 @@ async def _start_dhan_stream():
             }
             asyncio.create_task(_broadcast_option_tick(payload))
 
+        # ── Index futures ticks (basis for liquidity mapping) ──
+        fut_sym = _FUTURES_SEC_TO_SYMBOL.get(sec_id)
+        if fut_sym:
+            try:
+                price = float(tick.ltp)
+            except (TypeError, ValueError):
+                price = 0.0
+            if price > 0:
+                _FUTURES_LTP[fut_sym] = price
+                _FUTURES_TICK_TS[fut_sym] = time.monotonic()
+            return
+
         # ── Index ticks (existing) ──
         symbol = SECURITY_ID_TO_SYMBOL.get(sec_id)
         if not symbol:
@@ -560,6 +712,7 @@ async def _start_dhan_stream():
             "ltp": tick.ltp,
             "timestamp": tick.timestamp.isoformat(),
         }
+        _record_index_tick(symbol, tick.ltp)
         asyncio.create_task(stream_hub.broadcast(symbol, payload))
 
     def on_depth(depth):
@@ -567,7 +720,8 @@ async def _start_dhan_stream():
         try:
             ob_feature_extractor.update_depth(
                 bids=depth.bids if depth.bids else [],
-                asks=depth.asks if depth.asks else []
+                asks=depth.asks if depth.asks else [],
+                security_id=str(getattr(depth, "security_id", "") or ""),
             )
         except Exception as e:
             logger.debug(f"Depth processing error: {e}")
@@ -600,6 +754,7 @@ async def _start_dhan_stream():
                     instrument_type=InstrumentType.INDEX,
                 )
 
+            await _subscribe_index_futures(ws)
             await _resubscribe_tracked_option_contracts()
 
             logger.info("✓ Dhan WebSocket feed connected and subscribed")
@@ -838,7 +993,7 @@ async def _subscribe_option_strikes(symbol: str, ws_strikes: list, all_strikes: 
             exc_seg = ExchangeSegment.NSE_FNO if exc_seg_str == "NSE_FNO" else ExchangeSegment.BSE_FNO
             for depth_inst in new_instruments[:4]:
                 try:
-                    await _dhan_ws.subscribe_depth(
+                    await _dhan_ws.subscribe_full(
                         security_id=depth_inst["security_id"],
                         exchange_segment=exc_seg,
                         instrument_type=InstrumentType.OPTIDX,
@@ -1126,6 +1281,134 @@ async def _gann_trade_alert_worker():
         await asyncio.sleep(sleep_seconds)
 
 
+async def _cockpit_telegram_worker():
+    """Push thin cockpit strip snapshots to Telegram on real state change only."""
+    await asyncio.sleep(18)
+    symbols = ["NIFTY", "SENSEX", "BANKNIFTY"]
+    booted = False
+
+    while True:
+        sleep_seconds = 25
+        try:
+            enabled = str(os.getenv("TELEGRAM_COCKPIT_STRIP", "1")).strip().lower()
+            if enabled in ("0", "false", "off", "no"):
+                await asyncio.sleep(60)
+                continue
+            if not os.getenv("TELEGRAM_BOT_TOKEN") or not os.getenv("TELEGRAM_CHAT_ID"):
+                await asyncio.sleep(120)
+                continue
+
+            if not booted:
+                booted = True
+                asyncio.create_task(
+                    _send_telegram(
+                        "<b>Cockpit strip → Telegram</b>\n"
+                        "Online. One alert per ARMED / BUY / NO TRADE / IN TRADE "
+                        "(NIFTY · SENSEX · BANKNIFTY). No WAITING spam."
+                    )
+                )
+
+            now_ist = datetime.now(IST)
+            market_start = now_ist.replace(hour=9, minute=15, second=0, microsecond=0)
+            market_end = now_ist.replace(hour=15, minute=35, second=0, microsecond=0)
+            if now_ist.weekday() >= 5 or now_ist < market_start or now_ist > market_end:
+                sleep_seconds = 60
+            else:
+                from gann import signal_orchestrator
+                from gann.cockpit_telegram import (
+                    ALERT_STATES,
+                    cockpit_dedupe_key,
+                    format_cockpit_message,
+                    is_priority_transition,
+                )
+
+                try:
+                    heartbeat_min = float(os.getenv("TELEGRAM_COCKPIT_HEARTBEAT_MIN", "0") or 0)
+                except (TypeError, ValueError):
+                    heartbeat_min = 0.0
+                heartbeat_sec = max(0.0, heartbeat_min) * 60.0
+                try:
+                    cooldown_sec = float(os.getenv("TELEGRAM_COCKPIT_COOLDOWN_SEC", "120") or 120)
+                except (TypeError, ValueError):
+                    cooldown_sec = 120.0
+                cooldown_sec = max(30.0, cooldown_sec)
+                now_mono = time.monotonic()
+
+                for sym in symbols:
+                    try:
+                        packet = signal_orchestrator.get_last_packet(sym)
+                    except Exception:
+                        packet = None
+                    if not packet or not packet.get("available"):
+                        continue
+                    updated = float(packet.get("updated_at") or 0)
+                    if updated > 0 and (time.time() - updated) > 120:
+                        continue
+
+                    cockpit = packet.get("cockpit") if isinstance(packet.get("cockpit"), dict) else None
+                    if not cockpit:
+                        continue
+
+                    state = str(cockpit.get("state") or "WAITING").upper()
+                    key = cockpit_dedupe_key(cockpit, sym)
+                    prev = _COCKPIT_TELEGRAM_LAST.get(sym) or {}
+                    prev_key = str(prev.get("key") or "")
+                    prev_state = str(prev.get("state") or "")
+                    prev_ts = float(prev.get("ts") or 0)
+                    changed = key != prev_key
+
+                    # Silence WAITING — only track key so return-to-WAIT doesn't re-spam
+                    if state not in ALERT_STATES:
+                        if changed:
+                            _COCKPIT_TELEGRAM_LAST[sym] = {
+                                "key": key,
+                                "ts": prev_ts or now_mono,
+                                "state": state,
+                            }
+                        continue
+
+                    heartbeat = (
+                        (not changed)
+                        and heartbeat_sec > 0
+                        and prev_ts > 0
+                        and (now_mono - prev_ts) >= heartbeat_sec
+                    )
+                    if not changed and not heartbeat:
+                        continue
+
+                    # Same-ish alert within cooldown → drop (BUY / enter trade always pass)
+                    if (
+                        changed
+                        and prev_ts > 0
+                        and (now_mono - prev_ts) < cooldown_sec
+                        and not is_priority_transition(prev_state, state)
+                    ):
+                        _COCKPIT_TELEGRAM_LAST[sym] = {
+                            "key": key,
+                            "ts": prev_ts,
+                            "state": state,
+                        }
+                        continue
+
+                    msg = format_cockpit_message(
+                        cockpit,
+                        symbol=sym,
+                        spot=cockpit.get("spot") or packet.get("spot"),
+                        feed=str(packet.get("feed") or cockpit.get("feed") or "LIVE"),
+                        heartbeat=heartbeat,
+                    )
+                    _COCKPIT_TELEGRAM_LAST[sym] = {
+                        "key": key,
+                        "ts": now_mono,
+                        "state": state,
+                    }
+                    asyncio.create_task(_send_telegram(msg))
+        except Exception as e:
+            logger.debug(f"[Cockpit Telegram] Error: {e}")
+
+        await asyncio.sleep(sleep_seconds)
+
+
 # ══════════════════════════════════════════════════════════════════
 # AUTO SL/TARGET EXIT + TRAILING SL WORKER
 # ══════════════════════════════════════════════════════════════════
@@ -1182,6 +1465,8 @@ async def _evaluate_managed_positions():
     or missing feed freezes the stop instead of firing on an old price.
     """
     ist = IST
+    # Hung broker exit must not permanently mute the SL line
+    _release_stale_exit_claims()
 
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -1235,11 +1520,16 @@ async def _evaluate_managed_positions():
                     pnl_per_lot = abs(ltp - entry)
                     if elapsed_min >= _TIME_EXIT_MINUTES and pnl_per_lot <= _TIME_EXIT_DEAD_ZONE:
                         pnl = round((ltp - entry) * lot_size, 2)
-                        msg = (f"⏱️ <b>TIME EXIT</b> ({int(elapsed_min)}m)\n"
-                               f"{row['option_type']} {row['strike']} x{row['num_lots'] or 1}\n"
-                               f"Entry: ₹{entry} → Exit: ₹{ltp}\nP&L: ₹{pnl:.2f}")
-                        _dispatch_managed_exit(row, ltp, pnl, "TIME_EXIT", msg)
-                        continue
+                        # Intelligence-only advisory.  Per operator policy, only
+                        # the canonical SL line may auto-close a normal trade.
+                        if risk is not None and risk.get("exit_advisory") != "TIME_EXIT":
+                            risk["exit_advisory"] = "TIME_EXIT"
+                            risk["exit_advisory_at"] = datetime.now(ist).strftime('%Y-%m-%d %H:%M:%S')
+                            _save_position_risk_state()
+                            logger.warning(
+                                f"TIME EXIT advisory for position {pos_id} @ ₹{ltp} "
+                                f"(no auto-exit; SL line remains authoritative)"
+                            )
                 except Exception:
                     pass  # entry_time parsing issue — skip time check
 
@@ -1250,32 +1540,35 @@ async def _evaluate_managed_positions():
             sl = risk.get("sl")
             target = risk.get("target")
 
-            trail = compute_trailed_sl(
-                entry=float(entry or 0.0),
-                current_sl=float(sl or 0.0),
-                ltp=float(ltp),
-                trail_high=float(risk.get("trail_high") or entry or 0.0),
-                pending_high=float(risk.get("pending_high") or 0.0),
-                high_streak=int(risk.get("high_streak") or 0),
-                first_step_done=bool(risk.get("first_step_done")),
-            )
-            risk["trail_high"] = trail["trail_high"]
-            risk["pending_high"] = trail["pending_high"]
-            risk["high_streak"] = trail["high_streak"]
-            if trail["sl"] is not None:
-                prev_sl = sl
-                risk["sl"] = trail["sl"]
-                risk["first_step_done"] = True
-                risk["trail_armed"] = True
-                risk["sl_source"] = "trailing"
-                risk["sl_updated_at"] = datetime.now(ist).strftime('%Y-%m-%d %H:%M:%S')
-                sl = risk["sl"]
-                _save_position_risk_state()
-                logger.info(
-                    f"↗ Trail {row['option_type']} {row['strike']} (id {pos_id}): "
-                    f"SL ₹{prev_sl} → ₹{sl} | high ₹{risk['trail_high']} | LTP ₹{ltp}"
+            if _TRAILING_SL_PCT > 0:
+                trail = compute_trailed_sl(
+                    entry=float(entry or 0.0),
+                    current_sl=float(sl or 0.0),
+                    ltp=float(ltp),
+                    trail_high=float(risk.get("trail_high") or entry or 0.0),
+                    pending_high=float(risk.get("pending_high") or 0.0),
+                    high_streak=int(risk.get("high_streak") or 0),
+                    first_step_done=bool(risk.get("first_step_done")),
                 )
-                asyncio.create_task(_broadcast_sl_update(pos_id, float(sl), float(ltp), risk))
+                risk["trail_high"] = trail["trail_high"]
+                risk["pending_high"] = trail["pending_high"]
+                risk["high_streak"] = trail["high_streak"]
+                if trail["sl"] is not None:
+                    prev_sl = sl
+                    risk["sl"] = trail["sl"]
+                    risk["first_step_done"] = True
+                    risk["trail_armed"] = True
+                    risk["sl_source"] = "trailing"
+                    risk["sl_updated_at"] = datetime.now(ist).strftime('%Y-%m-%d %H:%M:%S')
+                    sl = risk["sl"]
+                    _save_position_risk_state()
+                    logger.info(
+                        f"↗ Trail {row['option_type']} {row['strike']} (id {pos_id}): "
+                        f"SL ₹{prev_sl} → ₹{sl} | high ₹{risk['trail_high']} | LTP ₹{ltp}"
+                    )
+                    asyncio.create_task(_broadcast_sl_update(pos_id, float(sl), float(ltp), risk))
+            else:
+                risk["trail_armed"] = False
 
             # ── Check SL hit ──
             # The active stop may sit above entry (locked profit) — still valid.
@@ -1288,11 +1581,26 @@ async def _evaluate_managed_positions():
 
             # ── Check Target hit ──
             if target and ltp >= target:
-                pnl = round((ltp - entry) * lot_size, 2)
-                msg = (f"🎯 <b>TARGET HIT</b>\n{row['option_type']} {row['strike']} x{row['num_lots'] or 1}\n"
-                       f"Entry: ₹{entry} → Exit: ₹{ltp}\nP&L: ₹{pnl:.2f}")
-                _dispatch_managed_exit(row, ltp, pnl, "TARGET_HIT", msg)
-                continue
+                from gann.auto_live_entry import should_auto_exit_on_target
+
+                if should_auto_exit_on_target(risk):
+                    pnl = round((float(ltp) - float(entry)) * lot_size, 2)
+                    msg = (
+                        f"🎯 <b>TARGET HIT</b>\n{row['option_type']} {row['strike']} "
+                        f"x{row['num_lots'] or 1}\n"
+                        f"Entry: ₹{entry} → Exit: ₹{ltp}\nP&L: ₹{pnl:.2f}"
+                    )
+                    _dispatch_managed_exit(row, float(ltp), pnl, "TARGET_HIT", msg)
+                    continue
+                # Manual / non-auto: target is advice only; SL remains the auto-close line.
+                if risk.get("exit_advisory") != "TARGET_HIT":
+                    risk["exit_advisory"] = "TARGET_HIT"
+                    risk["exit_advisory_at"] = datetime.now(ist).strftime('%Y-%m-%d %H:%M:%S')
+                    _save_position_risk_state()
+                    logger.warning(
+                        f"TARGET HIT advisory for position {pos_id} @ ₹{ltp} "
+                        f"(no auto-exit; SL line remains authoritative)"
+                    )
 
 
 async def _auto_exit_position(pos_id: int, exit_ltp: float, pnl: float, outcome: str):
@@ -1302,7 +1610,10 @@ async def _auto_exit_position(pos_id: int, exit_ltp: float, pnl: float, outcome:
 
     try:
         conn = sqlite3.connect(DB_PATH)
+        conn.row_factory = sqlite3.Row
         cur = conn.cursor()
+        cur.execute("SELECT * FROM option_positions WHERE id = ? AND status = 'OPEN'", (pos_id,))
+        pos_row = cur.fetchone()
         cur.execute("""
             UPDATE option_positions SET status = 'CLOSED', outcome = ?,
             exit_ltp = ?, exit_time = ?, pnl = ? WHERE id = ? AND status = 'OPEN'
@@ -1312,9 +1623,42 @@ async def _auto_exit_position(pos_id: int, exit_ltp: float, pnl: float, outcome:
         # Clean up risk tracking
         _POSITION_RISK.pop(pos_id, None)
         _save_position_risk_state()
+        if pos_row:
+            _attach_exit_analytics(
+                dict(pos_row),
+                outcome=str(outcome or ""),
+                exit_ltp=float(exit_ltp),
+                exit_time=now_ist,
+                pnl=float(pnl),
+            )
         logger.info(f"✓ AUTO EXIT [{outcome}]: ID:{pos_id} | Exit: {exit_ltp} | P&L: ₹{pnl}")
     except Exception as e:
         logger.error(f"Auto exit error for pos {pos_id}: {e}")
+
+
+def _link_intelligence_trade_outcome(
+    pos: Dict[str, Any],
+    exit_ltp: float,
+    outcome: str,
+    pnl: Optional[float] = None,
+) -> None:
+    """Best-effort journal linkage; a logging failure can never block an exit."""
+    try:
+        from gann.scalp_journal import link_scalp_outcome
+
+        entry = float(pos.get("entry_ltp") or 0)
+        link_scalp_outcome(
+            symbol=str(pos.get("symbol") or ""),
+            option_side=str(pos.get("option_type") or ""),
+            strike=float(pos.get("strike") or 0),
+            entry_ltp=entry,
+            exit_ltp=float(exit_ltp or 0),
+            pnl_points=round(float(exit_ltp or 0) - entry, 2),
+            outcome=str(outcome or ""),
+            position_id=int(pos.get("id") or 0) or None,
+        )
+    except Exception as e:
+        logger.debug(f"intelligence outcome link skipped: {e}")
 
 
 async def _broadcast_sl_update(pos_id: int, sl: float, ltp: float, risk: dict):
@@ -1340,6 +1684,7 @@ async def _run_managed_exit(pos_row: dict, exit_ltp: float, pnl: float, outcome:
             _EXIT_RETRY_AFTER[pos_id] = time.monotonic() + 5.0
             return
         _EXIT_RETRY_AFTER.pop(pos_id, None)
+        _link_intelligence_trade_outcome(pos_row, exit_ltp, outcome, pnl)
         asyncio.create_task(_send_telegram(message))
         asyncio.create_task(_broadcast_alert(outcome, pos_id, pos_row, exit_ltp, pnl))
     except Exception as e:
@@ -1369,11 +1714,22 @@ async def _auto_exit_managed_position(pos_row, exit_ltp: float, pnl: float, outc
         await _auto_exit_position(pos_id, exit_ltp, pnl, outcome)
         return True
 
+    sell_qty = _resolve_exit_sell_qty(
+        lot_size=int(pos_row.get("lot_size") or 0),
+        num_lots=int(pos_row.get("num_lots") or 1),
+        symbol=str(pos_row.get("symbol") or "NIFTY"),
+        security_id=str(pos_row.get("security_id") or ""),
+        exit_lots=0,
+    )
+    if sell_qty <= 0:
+        logger.error(f"Live auto exit skipped for pos {pos_id}: sell_qty=0")
+        return False
+
     req = LiveExitReq(
         position_id=pos_id,
         security_id=str(pos_row.get("security_id") or ""),
         exchange_segment="BSE_FNO" if str(pos_row.get("symbol") or "").upper() == "SENSEX" else "NSE_FNO",
-        quantity=int(pos_row.get("lot_size") or 0),
+        quantity=sell_qty,
         symbol=str(pos_row.get("symbol") or "NIFTY"),
         option_type=str(pos_row.get("option_type") or "CE"),
         strike=float(pos_row.get("strike") or 0.0),
@@ -1392,7 +1748,24 @@ async def _auto_exit_managed_position(pos_row, exit_ltp: float, pnl: float, outc
         )
         if result.get("success"):
             return True
+        err = str(result.get("error") or result.get("order_status") or "")
         logger.error(f"Live auto exit failed for pos {pos_id}: {result}")
+        # Retry once with broker-capped qty if reject looks like size/funds mismatch
+        broker_qty = _broker_open_qty_for_security(str(pos_row.get("security_id") or ""))
+        if broker_qty > 0 and broker_qty != sell_qty:
+            req.quantity = broker_qty
+            logger.warning(f"Retrying auto exit pos {pos_id} with broker qty={broker_qty} (was {sell_qty})")
+            result2 = await asyncio.to_thread(
+                _execute_live_exit_order,
+                req,
+                False,
+                f"auto_{outcome.lower()}_{pos_id}_retry",
+                f"Auto exit retry: {outcome}",
+                not claimed,
+            )
+            if result2.get("success"):
+                return True
+            logger.error(f"Live auto exit retry failed for pos {pos_id}: {result2} | prior={err}")
     except Exception as e:
         logger.error(f"Live auto exit error for pos {pos_id}: {e}")
     return False
@@ -1439,7 +1812,8 @@ def _kill_switch_payload() -> Dict[str, Any]:
     context = dict(_KILL_SWITCH_CONTEXT or {})
     reason = _KILL_SWITCH_REASON or None
     payload = {
-        "kill_switch_active": _KILL_SWITCH_ACTIVE,
+        "kill_switch_enabled": _KILL_SWITCH_ENABLED,
+        "kill_switch_active": bool(_KILL_SWITCH_ENABLED and _KILL_SWITCH_ACTIVE),
         "daily_loss_limit": _DAILY_LOSS_LIMIT,
         "live_realized_loss_limit": _LIVE_REALIZED_LOSS_LIMIT,
         "live_unrealized_loss_limit": _LIVE_UNREALIZED_LOSS_LIMIT,
@@ -1498,6 +1872,9 @@ def _refresh_kill_switch_state_for_today() -> None:
 
 async def _activate_kill_switch(reason: str, context: Optional[Dict[str, Any]] = None) -> bool:
     global _KILL_SWITCH_ACTIVE, _KILL_SWITCH_REASON, _KILL_SWITCH_TRIGGER_DATE, _KILL_SWITCH_CONTEXT
+    if not _KILL_SWITCH_ENABLED:
+        logger.info("Kill switch disabled; ignoring activation (%s)", reason)
+        return False
 
     _refresh_kill_switch_state_for_today()
     trigger_date = _today_ist_date()
@@ -2135,6 +2512,58 @@ def _live_position_open_qty(position: Dict[str, Any]) -> int:
     return max(0, buy_qty - sell_qty)
 
 
+def _broker_open_qty_for_security(security_id: str) -> int:
+    """Current open qty on Dhan for a security_id (0 if unknown)."""
+    sec = str(security_id or "").strip()
+    if not sec or dhan_order_client is None:
+        return 0
+    try:
+        snap = _get_live_positions_snapshot(force=False)
+        if not snap.get("success"):
+            return 0
+        for pos in snap.get("positions") or []:
+            if str(pos.get("securityId", "") or "").strip() != sec:
+                continue
+            if str(pos.get("positionType", "") or "").upper() == "CLOSED":
+                return 0
+            return max(0, int(_live_position_open_qty(pos)))
+    except Exception:
+        return 0
+    return 0
+
+
+def _resolve_exit_sell_qty(
+    *,
+    lot_size: int,
+    num_lots: int,
+    symbol: str,
+    security_id: str = "",
+    exit_lots: int = 0,
+) -> int:
+    """Sell qty = open units (never 2×). Cap to broker open when known."""
+    total_lot_size = max(0, int(lot_size or 0))
+    total_num_lots = max(1, int(num_lots or 1))
+    lot_unit = max(1, _default_symbol_lot_size(symbol))
+    expected = total_num_lots * lot_unit
+    # If local lot_size looks doubled vs num_lots × lot unit, prefer expected
+    if total_lot_size <= 0:
+        total_lot_size = expected
+    elif expected > 0 and total_lot_size > expected * 1.5:
+        logger.warning(
+            f"Exit qty corrected: local lot_size={total_lot_size} → expected={expected} "
+            f"(num_lots={total_num_lots} × lot_unit={lot_unit})"
+        )
+        total_lot_size = expected
+    per_lot = total_lot_size / total_num_lots if total_num_lots > 0 else total_lot_size
+    lots = int(exit_lots) if int(exit_lots or 0) > 0 else total_num_lots
+    is_full = lots >= total_num_lots
+    sell_qty = int(total_lot_size if is_full else max(1, int(per_lot * lots)))
+    broker_qty = _broker_open_qty_for_security(security_id)
+    if broker_qty > 0:
+        sell_qty = min(sell_qty, broker_qty)
+    return max(0, int(sell_qty))
+
+
 def _infer_symbol_from_live_position(position: Dict[str, Any]) -> str:
     trading_symbol = str(position.get("tradingSymbol", "") or "").strip().upper()
     for known in ("BANKNIFTY", "NIFTY", "SENSEX"):
@@ -2409,12 +2838,607 @@ def _sync_live_positions_with_broker(force: bool = True) -> Dict[str, Any]:
     except Exception as e:
         logger.debug(f"orphan risk prune skipped: {e}")
 
+    trade_ledger = _reconcile_trade_ledger(force=force)
+
     return {
         "success": True,
         "closed": closed,
         "imported": imported,
         "broker_open": len(_broker_open_security_ids(broker_positions)),
         "broker_rows": len(broker_positions),
+        "trade_ledger": trade_ledger,
+    }
+
+
+def _reconcile_trade_ledger(force: bool = False) -> Dict[str, Any]:
+    """Ingest Dhan trade book into trade_fills / trade_rounds (throttled unless force)."""
+    global _TRADE_LEDGER_LAST_TS
+    now = time.monotonic()
+    if not force and (now - float(_TRADE_LEDGER_LAST_TS or 0)) < 120.0:
+        return {"success": True, "skipped": True, "reason": "throttle"}
+    if dhan_order_client is None:
+        return {"success": False, "error": "Live trading not available"}
+    try:
+        from gann.trade_reconcile import reconcile_from_client
+
+        out = reconcile_from_client(dhan_order_client, db_path=DB_PATH)
+        if out.get("success"):
+            _TRADE_LEDGER_LAST_TS = now
+        return out
+    except Exception as e:
+        logger.debug(f"trade ledger reconcile skipped: {e}")
+        return {"success": False, "error": str(e)}
+
+
+def _journal_history_and_book(trade_mode: str = "live") -> Dict[str, Any]:
+    """Closed local trades → trade book, W/M/Y buckets, FY month strip, analytics."""
+    start_capital = float(os.environ.get("TJ_START_CAPITAL", "10000") or 10000)
+    fantasy_daily_pct = float(os.environ.get("TJ_FANTASY_DAILY_PCT", "1.0") or 1.0)
+    charge_pct = float(os.environ.get("TJ_CHARGE_PCT", "0.05") or 0.05)  # ~0.05% of turnover estimate
+    today = _today_ist_date()
+    try:
+        today_dt = datetime.strptime(today, "%Y-%m-%d").date()
+    except Exception:
+        today_dt = datetime.now(IST).date()
+
+    # Only CLOSED trades on/after this date feed compounding + pace (ignore old paper history).
+    # Default = today so the meter starts at start_capital until the first completed trade.
+    compound_from_raw = str(os.environ.get("TJ_COMPOUND_FROM", "") or "").strip()
+    if compound_from_raw:
+        try:
+            compound_from = datetime.strptime(compound_from_raw[:10], "%Y-%m-%d").date().isoformat()
+        except Exception:
+            compound_from = today
+    else:
+        compound_from = today
+
+    week_start = (today_dt - timedelta(days=today_dt.weekday())).isoformat()
+    month_start = today_dt.replace(day=1).isoformat()
+    year_start = today_dt.replace(month=1, day=1).isoformat()
+
+    # Indian FY: Apr → Mar
+    fy_start_year = today_dt.year if today_dt.month >= 4 else today_dt.year - 1
+    fy_label = f"FY{str(fy_start_year)[-2:]}-{str(fy_start_year + 1)[-2:]}"
+
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT id, symbol, option_type, strike, entry_ltp, exit_ltp, entry_time, exit_time,
+               lot_size, num_lots, pnl, trade_mode
+        FROM option_positions
+        WHERE status = 'CLOSED' AND exit_time IS NOT NULL AND trade_mode = ?
+        ORDER BY exit_time DESC
+        LIMIT 800
+        """,
+        (trade_mode,),
+    )
+    rows = [dict(r) for r in cur.fetchall()]
+    conn.close()
+
+    def _parse_dt(s: str) -> Optional[datetime]:
+        raw = str(s or "").strip()
+        if not raw:
+            return None
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(raw[:19] if "T" in raw or " " in raw else raw[:10], fmt)
+            except Exception:
+                continue
+        return None
+
+    trade_book: List[Dict[str, Any]] = []
+    for r in rows:
+        entry = float(r.get("entry_ltp") or 0)
+        exit_px = float(r.get("exit_ltp") or 0)
+        qty = int(r.get("lot_size") or 0) or max(1, int(r.get("num_lots") or 1))
+        invested = round(entry * qty, 2)
+        pnl = float(r.get("pnl") or 0)
+        pct = round((pnl / invested) * 100.0, 2) if invested > 0 else 0.0
+        et = _parse_dt(r.get("entry_time") or "")
+        xt = _parse_dt(r.get("exit_time") or "")
+        hold_mins = 0.0
+        if et and xt and xt >= et:
+            hold_mins = (xt - et).total_seconds() / 60.0
+        same_day = bool(et and xt and et.date() == xt.date())
+        category = "intraday" if same_day or hold_mins < 360 else "carry"
+        turnover = invested + abs(exit_px * qty)
+        charges = round(turnover * (charge_pct / 100.0), 2)
+        trade_book.append(
+            {
+                "id": r.get("id"),
+                "symbol": r.get("symbol") or "--",
+                "option_type": r.get("option_type") or "--",
+                "strike": float(r.get("strike") or 0),
+                "entry_time": r.get("entry_time") or "",
+                "exit_time": r.get("exit_time") or "",
+                "premium_buy": round(entry, 2),
+                "premium_sell": round(exit_px, 2),
+                "qty": qty,
+                "invested": invested,
+                "pnl": round(pnl, 2),
+                "return_pct": pct,
+                "hold_mins": round(hold_mins, 1),
+                "category": category,
+                "charges": charges,
+                "net_pnl": round(pnl - charges, 2),
+                "exit_date": str(r.get("exit_time") or "")[:10],
+            }
+        )
+
+    # Compounding / pace only from completed trades on/after TJ_COMPOUND_FROM
+    compound_book = [
+        t for t in trade_book
+        if str(t.get("exit_date") or "") >= compound_from
+    ]
+    has_completed = len(compound_book) > 0
+
+    def _stats_for(subset: List[Dict[str, Any]]) -> Dict[str, Any]:
+        pnls = [float(t["pnl"]) for t in subset]
+        nets = [float(t["net_pnl"]) for t in subset]
+        wins = sum(1 for p in pnls if p > 0)
+        losses = sum(1 for p in pnls if p <= 0)
+        n = len(subset)
+        gross = round(sum(pnls), 2)
+        charges = round(sum(float(t.get("charges") or 0) for t in subset), 2)
+        net = round(sum(nets), 2)
+        hold = [float(t.get("hold_mins") or 0) for t in subset if float(t.get("hold_mins") or 0) > 0]
+        avg_hold = round(sum(hold) / len(hold), 1) if hold else 0.0
+        gross_wins = sum(p for p in pnls if p > 0)
+        gross_losses = abs(sum(p for p in pnls if p < 0))
+        pf = round(gross_wins / gross_losses, 2) if gross_losses > 0 else (999.0 if gross_wins > 0 else 0.0)
+        return {
+            "trades": n,
+            "wins": wins,
+            "losses": losses,
+            "win_rate": round((wins / n) * 100.0, 1) if n else 0.0,
+            "pnl": gross,
+            "gross_pnl": gross,
+            "net_pnl": net,
+            "charges": charges,
+            "avg_hold_mins": avg_hold,
+            "profit_factor": pf,
+            "best": round(max(pnls), 2) if pnls else 0.0,
+            "worst": round(min(pnls), 2) if pnls else 0.0,
+            "rows": subset[:100],
+        }
+
+    def _bucket(start_iso: str) -> Dict[str, Any]:
+        subset = [t for t in trade_book if str(t.get("exit_date") or "") >= start_iso]
+        base = _stats_for(subset)
+        intra = _stats_for([t for t in subset if t.get("category") == "intraday"])
+        carry = _stats_for([t for t in subset if t.get("category") == "carry"])
+        # Cumulative series (oldest → newest)
+        chron = sorted(subset, key=lambda t: str(t.get("exit_time") or ""))
+        cum = 0.0
+        series = []
+        for t in chron:
+            cum += float(t.get("net_pnl") or t.get("pnl") or 0)
+            series.append({
+                "t": t.get("exit_time") or t.get("exit_date"),
+                "pnl": float(t.get("net_pnl") or 0),
+                "cumulative": round(cum, 2),
+                "win": 1 if float(t.get("pnl") or 0) > 0 else 0,
+            })
+        base["breakdown"] = {
+            "intraday": {k: intra[k] for k in ("trades", "pnl", "gross_pnl", "net_pnl", "win_rate", "avg_hold_mins", "profit_factor")},
+            "carry": {k: carry[k] for k in ("trades", "pnl", "gross_pnl", "net_pnl", "win_rate", "avg_hold_mins", "profit_factor")},
+            "total": {k: base[k] for k in ("trades", "pnl", "gross_pnl", "net_pnl", "win_rate", "avg_hold_mins", "profit_factor")},
+        }
+        base["series"] = series
+        return base
+
+    # FY month strip (Apr → Mar)
+    month_names = ["Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "Jan", "Feb", "Mar"]
+    months_out: List[Dict[str, Any]] = []
+    for i, name in enumerate(month_names):
+        m = 4 + i
+        y = fy_start_year
+        if m > 12:
+            m -= 12
+            y += 1
+        key = f"{y:04d}-{m:02d}"
+        subset = [t for t in trade_book if str(t.get("exit_date") or "").startswith(key)]
+        pnl = round(sum(float(t["pnl"]) for t in subset), 2)
+        months_out.append({
+            "key": key,
+            "label": name,
+            "year": y,
+            "month": m,
+            "trades": len(subset),
+            "pnl": pnl,
+            "tone": "flat" if abs(pnl) < 0.01 else ("up" if pnl > 0 else "down"),
+            "selected": (y == today_dt.year and m == today_dt.month),
+        })
+
+    selected_month = next((m["key"] for m in months_out if m.get("selected")), months_out[-1]["key"] if months_out else month_start[:7])
+
+    # Per-month full buckets for client select
+    month_buckets: Dict[str, Any] = {}
+    for m in months_out:
+        key = m["key"]
+        subset = [t for t in trade_book if str(t.get("exit_date") or "").startswith(key)]
+        base = _stats_for(subset)
+        intra = _stats_for([t for t in subset if t.get("category") == "intraday"])
+        carry = _stats_for([t for t in subset if t.get("category") == "carry"])
+        chron = sorted(subset, key=lambda t: str(t.get("exit_time") or ""))
+        cum = 0.0
+        series = []
+        for t in chron:
+            cum += float(t.get("net_pnl") or t.get("pnl") or 0)
+            series.append({
+                "t": t.get("exit_time") or t.get("exit_date"),
+                "pnl": float(t.get("net_pnl") or 0),
+                "cumulative": round(cum, 2),
+                "win": 1 if float(t.get("pnl") or 0) > 0 else 0,
+            })
+        base["breakdown"] = {
+            "intraday": {k: intra[k] for k in ("trades", "pnl", "gross_pnl", "net_pnl", "win_rate", "avg_hold_mins", "profit_factor")},
+            "carry": {k: carry[k] for k in ("trades", "pnl", "gross_pnl", "net_pnl", "win_rate", "avg_hold_mins", "profit_factor")},
+            "total": {k: base[k] for k in ("trades", "pnl", "gross_pnl", "net_pnl", "win_rate", "avg_hold_mins", "profit_factor")},
+        }
+        base["series"] = series
+        base["label"] = f"{m['label']} {m['year']}"
+        month_buckets[key] = base
+
+    total_pnl = round(sum(float(t["pnl"]) for t in compound_book), 2)
+    current_equity = round(start_capital + total_pnl, 2)
+    actual_return_pct = round((total_pnl / start_capital) * 100.0, 2) if start_capital > 0 else 0.0
+    dates = sorted({str(t.get("exit_date") or "") for t in compound_book if t.get("exit_date")})
+    day_span = 1
+    if len(dates) >= 2:
+        try:
+            d0 = datetime.strptime(dates[0], "%Y-%m-%d").date()
+            d1 = datetime.strptime(dates[-1], "%Y-%m-%d").date()
+            day_span = max(1, (d1 - d0).days)
+        except Exception:
+            day_span = max(1, len(dates))
+    elif dates:
+        day_span = 1
+    else:
+        day_span = 0
+    actual_daily_pct = round(
+        (((current_equity / start_capital) ** (1.0 / max(day_span, 1))) - 1.0) * 100.0, 4
+    ) if has_completed and start_capital > 0 and current_equity > 0 else 0.0
+
+    # ── Fibonacci spiral compounding (fantasy) on top of current real capital ──
+    # Classic fib ratios as monthly % steps (scaled). Spiral cycles: 0.382 → φ → φ² …
+    PHI = 1.618033988749895
+    fib_scale = float(os.environ.get("TJ_FIB_SCALE", "0.5") or 0.5)
+    fib_monthly_raw = [0.382, 0.5, 0.618, 1.0, 1.618, 2.618]
+    fib_monthly_pct = [round(x * fib_scale, 4) for x in fib_monthly_raw]
+
+    def _fib_spiral_path(start_eq: float, months: int) -> List[Dict[str, Any]]:
+        eq = float(start_eq)
+        out = [{"month": 0, "equity": round(eq, 2), "rate_pct": 0.0}]
+        for m in range(1, months + 1):
+            rate = fib_monthly_pct[(m - 1) % len(fib_monthly_pct)]
+            eq *= 1.0 + rate / 100.0
+            out.append({"month": m, "equity": round(eq, 2), "rate_pct": rate})
+        return out
+
+    horizon_months = 60  # 5 years
+    # Fantasy from NOW (current real capital) — user request
+    fantasy_forward = _fib_spiral_path(current_equity, horizon_months)
+    # What spiral would have produced from start over elapsed months (pace compare)
+    elapsed_months = max(0, int(round(day_span / 30.0))) if has_completed else 0
+    fantasy_from_start = _fib_spiral_path(start_capital, max(elapsed_months, horizon_months, 1))
+    fantasy_should_be = (
+        fantasy_from_start[min(elapsed_months, len(fantasy_from_start) - 1)]["equity"]
+        if has_completed else start_capital
+    )
+
+    # Real forward projection at measured daily pace (capped so short streaks don't explode the chart)
+    real_forward: List[Dict[str, Any]] = [{"month": 0, "equity": round(current_equity, 2)}]
+    rd = max(0.0, actual_daily_pct) / 100.0
+    rd = min(rd, 0.0025)  # cap ~0.25%/day for forward visualization only
+    for m in range(1, horizon_months + 1):
+        # ~21 trading days/month
+        eq_m = current_equity * ((1.0 + rd) ** (21 * m)) if rd > 0 else current_equity
+        real_forward.append({"month": m, "equity": round(eq_m, 2)})
+
+    year_marks = []
+    for y in (1, 2, 3, 4, 5):
+        mi = y * 12
+        year_marks.append({
+            "year": y,
+            "fantasy": fantasy_forward[mi]["equity"] if mi < len(fantasy_forward) else fantasy_forward[-1]["equity"],
+            "real": real_forward[mi]["equity"] if mi < len(real_forward) else real_forward[-1]["equity"],
+        })
+
+    fantasy_equity = fantasy_should_be
+    fantasy_return_pct = (
+        round(((fantasy_should_be / start_capital) - 1.0) * 100.0, 2)
+        if has_completed and start_capital > 0 else 0.0
+    )
+    pace = (
+        ("ahead" if current_equity >= fantasy_should_be else "behind")
+        if has_completed else "waiting"
+    )
+
+    # Fib spiral average rates (cycle mean → daily / weekly / yearly equivalents)
+    fib_monthly_avg = (
+        round(sum(fib_monthly_pct) / len(fib_monthly_pct), 4) if fib_monthly_pct else 0.0
+    )
+    fib_daily_avg = round(fib_monthly_avg / 21.0, 4)
+    fib_weekly_avg = round(fib_daily_avg * 5.0, 4)
+    fib_yearly_avg = round(((1.0 + fib_monthly_avg / 100.0) ** 12 - 1.0) * 100.0, 2)
+    spiral_return_pct = fantasy_return_pct  # % gain spiral expects on start capital so far
+
+    # ── Traders Diary (calendar daily PnL) — full book for history view ──
+    daily_map: Dict[str, float] = {}
+    for t in trade_book:
+        d = str(t.get("exit_date") or "")
+        if not d:
+            continue
+        daily_map[d] = round(daily_map.get(d, 0.0) + float(t.get("pnl") or 0), 2)
+
+    # Pace averages ONLY from completed trades in the compound window
+    pace_daily_map: Dict[str, float] = {}
+    for t in compound_book:
+        d = str(t.get("exit_date") or "")
+        if not d:
+            continue
+        pace_daily_map[d] = round(pace_daily_map.get(d, 0.0) + float(t.get("pnl") or 0), 2)
+
+    # Real average % on start capital (traded-day mean) vs spiral averages
+    def _mean(vals: List[float]) -> float:
+        return round(sum(vals) / len(vals), 4) if vals else 0.0
+
+    daily_pcts = [
+        round((pnl / start_capital) * 100.0, 4)
+        for pnl in pace_daily_map.values()
+        if start_capital > 0
+    ]
+    avg_daily_pct = _mean(daily_pcts) if has_completed else None
+
+    week_pnl: Dict[str, float] = {}
+    for d, pnl in pace_daily_map.items():
+        try:
+            dt = datetime.strptime(d, "%Y-%m-%d").date()
+            iso = dt.isocalendar()
+            key = f"{iso.year}-W{iso.week:02d}"
+        except Exception:
+            key = d[:7]
+        week_pnl[key] = round(week_pnl.get(key, 0.0) + float(pnl), 2)
+    weekly_pcts = [
+        round((pnl / start_capital) * 100.0, 4)
+        for pnl in week_pnl.values()
+        if start_capital > 0
+    ]
+    avg_weekly_pct = _mean(weekly_pcts) if has_completed else None
+
+    year_pnl: Dict[str, float] = {}
+    for d, pnl in pace_daily_map.items():
+        y = d[:4] if len(d) >= 4 else "0000"
+        year_pnl[y] = round(year_pnl.get(y, 0.0) + float(pnl), 2)
+    yearly_pcts = [
+        round((pnl / start_capital) * 100.0, 4)
+        for pnl in year_pnl.values()
+        if start_capital > 0
+    ]
+    avg_yearly_pct = (
+        round(sum(yearly_pcts) / len(yearly_pcts), 2) if (has_completed and yearly_pcts) else None
+    )
+
+    def _delta(real_v: Optional[float], spiral_v: float) -> Dict[str, Any]:
+        if real_v is None or not has_completed:
+            return {
+                "real": None,
+                "spiral": spiral_v,
+                "delta": None,
+                "pace": "waiting",
+                "ready": False,
+            }
+        dlt = round(float(real_v) - spiral_v, 4)
+        return {
+            "real": real_v,
+            "spiral": spiral_v,
+            "delta": dlt,
+            "pace": "ahead" if dlt >= 0 else "behind",
+            "ready": True,
+        }
+
+    pace_tracker = {
+        "ready": has_completed,
+        "waiting_reason": None if has_completed else "No completed trade yet — pace starts after your first closed trade",
+        "compound_from": compound_from,
+        "completed_trades": len(compound_book),
+        "capital": _delta(actual_return_pct if has_completed else None, spiral_return_pct if has_completed else 0.0),
+        "daily": _delta(avg_daily_pct, fib_daily_avg),
+        "weekly": _delta(avg_weekly_pct, fib_weekly_avg),
+        "yearly": _delta(avg_yearly_pct, fib_yearly_avg),
+        "traded_days": len(daily_pcts),
+        "traded_weeks": len(weekly_pcts),
+        "traded_years": len(yearly_pcts),
+    }
+
+    def _month_diary(y: int, m: int) -> Dict[str, Any]:
+        import calendar as _cal
+        key = f"{y:04d}-{m:02d}"
+        days_in = _cal.monthrange(y, m)[1]
+        first_wd = _cal.monthrange(y, m)[0]  # Mon=0
+        cells = []
+        # leading blanks
+        for _ in range(first_wd):
+            cells.append({"day": 0, "pnl": None, "tone": "empty"})
+        traded = 0
+        profit_days = 0
+        month_pnl = 0.0
+        best_day = None
+        best_pnl = None
+        for day in range(1, days_in + 1):
+            iso = f"{y:04d}-{m:02d}-{day:02d}"
+            pnl = daily_map.get(iso)
+            tone = "flat"
+            if pnl is None:
+                tone = "none"
+            else:
+                traded += 1
+                month_pnl += pnl
+                if pnl > 0:
+                    profit_days += 1
+                    tone = "up"
+                elif pnl < 0:
+                    tone = "down"
+                else:
+                    tone = "flat"
+                if best_pnl is None or pnl > best_pnl:
+                    best_pnl = pnl
+                    best_day = iso
+            cells.append({"day": day, "date": iso, "pnl": pnl, "tone": tone})
+        # streak within month
+        win_streak = 0
+        cur_streak = 0
+        max_win = 0
+        for day in range(1, days_in + 1):
+            iso = f"{y:04d}-{m:02d}-{day:02d}"
+            pnl = daily_map.get(iso)
+            if pnl is None:
+                continue
+            if pnl > 0:
+                cur_streak += 1
+                max_win = max(max_win, cur_streak)
+            else:
+                cur_streak = 0
+        # trading days in month ≈ weekdays
+        trading_days = sum(1 for day in range(1, days_in + 1) if datetime(y, m, day).weekday() < 5)
+        return {
+            "key": key,
+            "label": datetime(y, m, 1).strftime("%b %Y"),
+            "year": y,
+            "month": m,
+            "cells": cells,
+            "month_pnl": round(month_pnl, 2),
+            "traded_days": traded,
+            "profit_days": profit_days,
+            "trading_days": trading_days,
+            "best_day": best_day,
+            "best_pnl": round(best_pnl, 2) if best_pnl is not None else None,
+            "max_win_streak": max_win,
+            "insight": (
+                f"{datetime(y, m, 1).strftime('%b %Y')}: profitable days "
+                f"{profit_days}/{traded} traded days"
+                if traded else f"{datetime(y, m, 1).strftime('%b %Y')}: no trades yet"
+            ),
+        }
+
+    # 4-month window centered on current month (prev, current, next, next+1)
+    diary_months = []
+    for off in (-1, 0, 1, 2):
+        mm = today_dt.month + off
+        yy = today_dt.year
+        while mm < 1:
+            mm += 12
+            yy -= 1
+        while mm > 12:
+            mm -= 12
+            yy += 1
+        diary_months.append(_month_diary(yy, mm))
+
+    # All-time best day
+    all_best_day = None
+    all_best_pnl = None
+    for d, pnl in daily_map.items():
+        if all_best_pnl is None or pnl > all_best_pnl:
+            all_best_pnl = pnl
+            all_best_day = d
+    cur_diary = diary_months[1] if len(diary_months) > 1 else diary_months[0]
+
+    # Global current streak (from most recent traded day backward)
+    sorted_days = sorted(daily_map.keys(), reverse=True)
+    current_streak = 0
+    for d in sorted_days:
+        if daily_map[d] > 0:
+            current_streak += 1
+        else:
+            break
+
+    diary = {
+        "selected_month": cur_diary["key"],
+        "snapshot": {
+            "label": cur_diary["label"],
+            "net_pnl": cur_diary["month_pnl"],
+            "most_profitable_period": {
+                "pnl": cur_diary["best_pnl"],
+                "date": cur_diary["best_day"],
+            },
+            "most_profitable_all_time": {
+                "pnl": round(all_best_pnl, 2) if all_best_pnl is not None else None,
+                "date": all_best_day,
+            },
+            "trading_days": cur_diary["trading_days"],
+            "traded_on": cur_diary["traded_days"],
+            "in_profit_days": cur_diary["profit_days"],
+            "winning_streak": cur_diary["max_win_streak"],
+            "current_streak": current_streak,
+        },
+        "calendars": diary_months,
+        "summary_rows": [
+            {
+                "month": dm["label"],
+                "overall_pnl": dm["month_pnl"],
+                "net_pnl": dm["month_pnl"],
+                "total_trades": sum(1 for t in trade_book if str(t.get("exit_date") or "").startswith(dm["key"])),
+                "charges": round(sum(float(t.get("charges") or 0) for t in trade_book if str(t.get("exit_date") or "").startswith(dm["key"])), 2),
+                "traded_days": dm["traded_days"],
+                "profit_days": dm["profit_days"],
+            }
+            for dm in diary_months
+        ],
+    }
+
+    return {
+        "trade_book": trade_book[:100],
+        "history": {
+            "week": _bucket(week_start),
+            "month": _bucket(month_start),
+            "year": _bucket(year_start),
+            "analytics": {
+                "fy_label": fy_label,
+                "selected_month": selected_month,
+                "months": months_out,
+                "month_buckets": month_buckets,
+            },
+        },
+        "diary": diary,
+        "compounding": {
+            "start_capital": start_capital,
+            "current_equity": current_equity,
+            "total_pnl": total_pnl,
+            "actual_return_pct": actual_return_pct if has_completed else None,
+            "actual_daily_pct": actual_daily_pct if has_completed else None,
+            "avg_daily_pct": avg_daily_pct,
+            "avg_weekly_pct": avg_weekly_pct,
+            "avg_yearly_pct": avg_yearly_pct,
+            "fantasy_method": "fibonacci_spiral",
+            "phi": PHI,
+            "fib_monthly_pct": fib_monthly_pct,
+            "fib_scale": fib_scale,
+            "fib_monthly_avg": fib_monthly_avg,
+            "fib_daily_avg": fib_daily_avg,
+            "fib_weekly_avg": fib_weekly_avg,
+            "fib_yearly_avg": fib_yearly_avg,
+            "fantasy_should_be": round(fantasy_should_be, 2),
+            "fantasy_equity": round(fantasy_should_be, 2),
+            "fantasy_return_pct": fantasy_return_pct,
+            "fantasy_daily_pct": fib_daily_avg,
+            "day_span": day_span,
+            "elapsed_months": elapsed_months,
+            "horizon_months": horizon_months,
+            "pace": pace,
+            "gap_vs_spiral": round(current_equity - fantasy_should_be, 2) if has_completed else None,
+            "ready": has_completed,
+            "compound_from": compound_from,
+            "completed_trades": len(compound_book),
+            "pace_tracker": pace_tracker,
+            "projection": {
+                "fantasy": fantasy_forward,
+                "real": real_forward,
+                "year_marks": year_marks,
+            },
+        },
     }
 
 
@@ -2430,6 +3454,11 @@ def _build_live_trader_journal(force: bool = True) -> Dict[str, Any]:
     pos_resp = _get_live_positions_snapshot(force=False)
     trades_resp = dhan_order_client.get_trades()
     orders_resp = dhan_order_client.get_orders()
+    funds_resp = {}
+    try:
+        funds_resp = dhan_order_client.get_funds() or {}
+    except Exception:
+        funds_resp = {"success": False}
 
     positions = pos_resp.get("positions", []) if pos_resp.get("success") else []
     raw_trades = trades_resp.get("trades", []) if trades_resp.get("success") else []
@@ -2573,7 +3602,21 @@ def _build_live_trader_journal(force: bool = True) -> Dict[str, Any]:
     win_rate = round((wins / closed_n) * 100.0, 1) if closed_n else 0.0
     pnls = [float(r.get("pnl") or 0) for r in closed_positions]
 
+    hist = _journal_history_and_book("live")
     now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
+    avail = float(funds_resp.get("available_balance") or 0) if isinstance(funds_resp, dict) else 0.0
+    sod = float(funds_resp.get("sod_limit") or funds_resp.get("collateral") or 0) if isinstance(funds_resp, dict) else 0.0
+    utilized = float(
+        funds_resp.get("utilized_amount")
+        or funds_resp.get("utilized_margin")
+        or funds_resp.get("used_margin")
+        or 0
+    ) if isinstance(funds_resp, dict) else 0.0
+
+    compounding = hist.get("compounding") or {}
+    start_cap = float(compounding.get("start_capital") or 10000) or 10000.0
+    today_capital_pct = round((realized_pnl / start_cap) * 100.0, 2) if start_cap > 0 else 0.0
+
     return {
         "success": True,
         "source": "dhan",
@@ -2581,6 +3624,12 @@ def _build_live_trader_journal(force: bool = True) -> Dict[str, Any]:
         "as_of": now_ist,
         "trade_date": _today_ist_date(),
         "sync": sync,
+        "funds": {
+            "available_balance": round(avail, 2),
+            "sod_limit": round(sod, 2),
+            "utilized_margin": round(utilized, 2),
+            "ok": bool(funds_resp.get("success", True)) if isinstance(funds_resp, dict) else False,
+        },
         "summary": {
             "realized_pnl": round(realized_pnl, 2),
             "unrealized_pnl": round(unrealized_pnl, 2),
@@ -2595,16 +3644,224 @@ def _build_live_trader_journal(force: bool = True) -> Dict[str, Any]:
             "win_rate": win_rate,
             "best_trade": round(max(pnls), 2) if pnls else 0.0,
             "worst_trade": round(min(pnls), 2) if pnls else 0.0,
+            "today_capital_pct": today_capital_pct,
+            "start_capital": start_cap,
         },
         "open_positions": open_positions,
         "closed_positions": closed_positions,
         "past_trades": past_trades[:100],
         "orders": orders[:50],
+        "trade_book": hist.get("trade_book") or [],
+        "history": hist.get("history") or {},
+        "diary": hist.get("diary") or {},
+        "compounding": compounding,
         "errors": {
             "positions": None if pos_resp.get("success") else pos_resp.get("error"),
             "trades": None if trades_resp.get("success") else trades_resp.get("error"),
             "orders": None if orders_resp.get("success") else orders_resp.get("error"),
+            "funds": None if (isinstance(funds_resp, dict) and funds_resp.get("success", True)) else (funds_resp.get("error") if isinstance(funds_resp, dict) else "funds_unavailable"),
         },
+    }
+
+
+def _build_paper_trader_journal() -> Dict[str, Any]:
+    """Paper Trader Journal — same shape as live, sourced from local option_positions @ 10k capital."""
+    start_cap = float(os.environ.get("TJ_START_CAPITAL", "10000") or 10000)
+    hist = _journal_history_and_book("paper")
+    compounding = hist.get("compounding") or {}
+    now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
+    today = _today_ist_date()
+
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT id, symbol, option_type, strike, security_id, entry_ltp, current_ltp,
+               exit_ltp, entry_time, exit_time, lot_size, num_lots, pnl, status, outcome,
+               context_json, trading_symbol
+        FROM option_positions
+        WHERE trade_mode = 'paper'
+        ORDER BY COALESCE(exit_time, entry_time) DESC
+        LIMIT 500
+        """
+    )
+    rows = [dict(r) for r in cur.fetchall()]
+    conn.close()
+
+    open_positions: List[Dict[str, Any]] = []
+    closed_positions: List[Dict[str, Any]] = []
+    realized_pnl = 0.0          # all-time (for equity)
+    realized_today = 0.0        # hero "today" card
+    unrealized_pnl = 0.0
+    buy_value = 0.0
+    sell_value = 0.0
+    buy_value_today = 0.0
+    sell_value_today = 0.0
+    past_trades: List[Dict[str, Any]] = []
+    wins_today = 0
+    losses_today = 0
+    closed_today: List[Dict[str, Any]] = []
+
+    def _is_today(exit_time: Any) -> bool:
+        raw = str(exit_time or "").strip()
+        return bool(raw) and raw[:10] == today
+
+    for r in rows:
+        qty = int(r.get("lot_size") or 0) or max(1, int(r.get("num_lots") or 1))
+        entry = float(r.get("entry_ltp") or 0)
+        status = str(r.get("status") or "").upper()
+        opt = str(r.get("option_type") or "").upper()
+        sym = str(r.get("symbol") or "").upper()
+        try:
+            strike = float(r.get("strike") or 0)
+        except Exception:
+            strike = 0.0
+        base = {
+            "id": r.get("id"),
+            "symbol": sym or "--",
+            "trading_symbol": str(r.get("trading_symbol") or ""),
+            "option_type": opt or "--",
+            "strike": strike,
+            "security_id": str(r.get("security_id") or ""),
+            "product": "PAPER",
+            "buy_qty": qty if status == "OPEN" else qty,
+            "sell_qty": 0 if status == "OPEN" else qty,
+            "buy_avg": round(entry, 2),
+            "sell_avg": round(float(r.get("exit_ltp") or 0), 2),
+            "ltp": round(float(r.get("current_ltp") or r.get("exit_ltp") or entry), 2),
+            "status": status,
+        }
+        if status == "OPEN":
+            cur_ltp = float(r.get("current_ltp") or entry)
+            u_pnl = float(r.get("pnl") if r.get("pnl") is not None else (cur_ltp - entry) * qty)
+            unrealized_pnl += u_pnl
+            buy_value += entry * qty
+            open_positions.append({
+                **base,
+                "net_qty": qty,
+                "unrealized_pnl": round(u_pnl, 2),
+                "entry_time": r.get("entry_time"),
+            })
+            past_trades.append({
+                "symbol": sym,
+                "side": "BUY",
+                "option_type": opt,
+                "strike": strike,
+                "qty": qty,
+                "price": round(entry, 2),
+                "value": round(entry * qty, 2),
+                "exchange_time": r.get("entry_time") or "",
+                "security_id": str(r.get("security_id") or ""),
+                "product": "PAPER",
+            })
+        else:
+            exit_px = float(r.get("exit_ltp") or entry)
+            pnl = float(r.get("pnl") or (exit_px - entry) * qty)
+            realized_pnl += pnl
+            buy_value += entry * qty
+            sell_value += exit_px * qty
+            row_closed = {
+                **base,
+                "net_qty": 0,
+                "pnl": round(pnl, 2),
+                "realized_pnl": round(pnl, 2),
+                "entry_time": r.get("entry_time"),
+                "exit_time": r.get("exit_time"),
+                "outcome": r.get("outcome") or "",
+            }
+            closed_positions.append(row_closed)
+            if _is_today(r.get("exit_time")):
+                realized_today += pnl
+                buy_value_today += entry * qty
+                sell_value_today += exit_px * qty
+                closed_today.append(row_closed)
+                if pnl > 0:
+                    wins_today += 1
+                else:
+                    losses_today += 1
+            past_trades.append({
+                "symbol": sym,
+                "side": "BUY",
+                "option_type": opt,
+                "strike": strike,
+                "qty": qty,
+                "price": round(entry, 2),
+                "value": round(entry * qty, 2),
+                "exchange_time": r.get("entry_time") or "",
+                "security_id": str(r.get("security_id") or ""),
+                "product": "PAPER",
+            })
+            past_trades.append({
+                "symbol": sym,
+                "side": "SELL",
+                "option_type": opt,
+                "strike": strike,
+                "qty": qty,
+                "price": round(exit_px, 2),
+                "value": round(exit_px * qty, 2),
+                "exchange_time": r.get("exit_time") or "",
+                "security_id": str(r.get("security_id") or ""),
+                "product": "PAPER",
+            })
+
+    closed_positions.sort(key=lambda r: str(r.get("exit_time") or ""), reverse=True)
+    open_positions.sort(key=lambda r: abs(float(r.get("unrealized_pnl") or 0)), reverse=True)
+    past_trades.sort(key=lambda r: str(r.get("exchange_time") or ""), reverse=True)
+
+    closed_n_today = len(closed_today)
+    win_rate = round((wins_today / closed_n_today) * 100.0, 1) if closed_n_today else 0.0
+    pnls_today = [float(r.get("pnl") or 0) for r in closed_today]
+    today_capital_pct = round((realized_today / start_cap) * 100.0, 2) if start_cap > 0 else 0.0
+
+    open_cost = sum(
+        float(p.get("buy_avg") or 0) * int(p.get("net_qty") or 0) for p in open_positions
+    )
+    available = round(start_cap + realized_pnl - open_cost, 2)
+
+    return {
+        "success": True,
+        "source": "paper",
+        "mode": "paper",
+        "verified": False,
+        "as_of": now_ist,
+        "trade_date": today,
+        "sync": {"success": True, "skipped": True, "reason": "paper_mode"},
+        "funds": {
+            "available_balance": available,
+            "sod_limit": round(start_cap, 2),
+            "utilized_margin": round(open_cost, 2),
+            "ok": True,
+            "virtual": True,
+            "start_capital": round(start_cap, 2),
+        },
+        "summary": {
+            "realized_pnl": round(realized_today, 2),
+            "realized_pnl_all": round(realized_pnl, 2),
+            "unrealized_pnl": round(unrealized_pnl, 2),
+            "buy_value": round(buy_value_today, 2),
+            "sell_value": round(sell_value_today, 2),
+            "open_count": len(open_positions),
+            "closed_count": closed_n_today,
+            "fills_count": len(past_trades),
+            "orders_count": 0,
+            "wins": wins_today,
+            "losses": losses_today,
+            "win_rate": win_rate,
+            "best_trade": round(max(pnls_today), 2) if pnls_today else 0.0,
+            "worst_trade": round(min(pnls_today), 2) if pnls_today else 0.0,
+            "today_capital_pct": today_capital_pct,
+            "start_capital": start_cap,
+        },
+        "open_positions": open_positions,
+        "closed_positions": closed_positions,
+        "past_trades": past_trades[:100],
+        "orders": [],
+        "trade_book": hist.get("trade_book") or [],
+        "history": hist.get("history") or {},
+        "diary": hist.get("diary") or {},
+        "compounding": compounding,
+        "errors": {},
     }
 
 
@@ -2747,6 +4004,349 @@ def _get_gann_premium_history(symbol: str, trade_date: Optional[str] = None, lim
     ]
 
 
+def _dhan_mark_from_position(pos: Dict[str, Any], entry: float, open_qty: int, u_pnl: float) -> float:
+    """Dhan often omits ltp on positions — derive mark from unrealized when needed."""
+    mark = float(pos.get("ltp", 0) or pos.get("lastTradedPrice", 0) or 0)
+    if mark > 0:
+        return round(mark, 2)
+    if entry > 0 and open_qty > 0:
+        return round(entry + (u_pnl / open_qty), 2)
+    return round(entry, 2) if entry > 0 else 0.0
+
+
+def _dhan_open_position_for_symbol(symbol: str, *, force: bool = False) -> Optional[Dict[str, Any]]:
+    """Live open position for symbol — Dhan positions API only (no local invent)."""
+    sym = str(symbol or "").upper()
+    if not sym or dhan_order_client is None:
+        return None
+    try:
+        snap = _get_live_broker_pnl_snapshot(force=force)
+        if not snap.get("success"):
+            return None
+        matches = []
+        for pos in snap.get("positions") or []:
+            if not isinstance(pos, dict):
+                continue
+            open_qty = _live_position_open_qty(pos)
+            if open_qty <= 0 or str(pos.get("positionType", "") or "").upper() == "CLOSED":
+                continue
+            pos_sym = _infer_symbol_from_live_position(pos)
+            if pos_sym != sym:
+                continue
+            entry = float(pos.get("buyAvg", 0) or pos.get("costPrice", 0) or 0)
+            u_pnl = float(pos.get("unrealizedProfit", 0) or 0)
+            r_pnl = float(pos.get("realizedProfit", 0) or 0)
+            mark = _dhan_mark_from_position(pos, entry, open_qty, u_pnl)
+            lot_unit = max(1, _default_symbol_lot_size(sym))
+            matches.append({
+                "symbol": sym,
+                "option_type": _normalize_live_option_type(pos.get("drvOptionType")),
+                "strike": float(pos.get("drvStrikePrice", 0) or 0),
+                "security_id": str(pos.get("securityId", "") or "").strip(),
+                "entry_ltp": round(entry, 2),
+                "current_ltp": mark,
+                "pnl": round(u_pnl, 2),
+                "realized_pnl": round(r_pnl, 2),
+                "qty": int(open_qty),
+                "lot_size": int(open_qty),
+                "num_lots": max(1, int(round(open_qty / lot_unit))),
+                "buy_qty": int(float(pos.get("buyQty", 0) or 0)),
+                "sell_qty": int(float(pos.get("sellQty", 0) or 0)),
+                "buy_avg": round(entry, 2),
+                "sell_avg": round(float(pos.get("sellAvg", 0) or 0), 2),
+                "product": str(pos.get("productType", "") or "").strip(),
+                "position_type": str(pos.get("positionType", "") or "").strip(),
+                "exchange_segment": str(pos.get("exchangeSegment", "") or "").strip(),
+                "trade_mode": "live",
+                "pnl_source": "dhan",
+                "source": "dhan",
+                "trading_symbol": str(pos.get("tradingSymbol", "") or "").strip(),
+                # Merge app-managed SL/target when we have a local risk row
+                "sl": None,
+                "target": None,
+            })
+            # Attach local risk if this security is already tracked
+            try:
+                with get_db() as conn:
+                    cur = conn.cursor()
+                    cur.execute(
+                        """
+                        SELECT id FROM option_positions
+                        WHERE status='OPEN' AND trade_mode='live'
+                          AND UPPER(symbol)=? AND CAST(security_id AS TEXT)=?
+                        ORDER BY id DESC LIMIT 1
+                        """,
+                        (sym, str(pos.get("securityId", "") or "").strip()),
+                    )
+                    row = cur.fetchone()
+                    if row:
+                        lid = int(row["id"])
+                        matches[-1]["id"] = lid
+                        risk = _POSITION_RISK.get(lid) or {}
+                        sl_v = float(risk.get("sl") or 0)
+                        tg_v = float(risk.get("target") or 0)
+                        if sl_v > 0:
+                            matches[-1]["sl"] = round(sl_v, 2)
+                        if tg_v > 0:
+                            matches[-1]["target"] = round(tg_v, 2)
+            except Exception:
+                pass
+        if not matches:
+            return None
+        matches.sort(key=lambda r: abs(float(r.get("pnl") or 0)), reverse=True)
+        return matches[0]
+    except Exception as e:
+        logger.debug(f"Dhan open-position for strip skipped: {e}")
+        return None
+
+
+def _dhan_open_rows_for_symbol(symbol: str, *, force: bool = True) -> List[Dict[str, Any]]:
+    """All open Dhan legs for symbol — used by active-positions panel."""
+    sym = str(symbol or "").upper()
+    if not sym or dhan_order_client is None:
+        return []
+    snap = _get_live_positions_snapshot(force=force)
+    if not snap.get("success"):
+        return []
+    # Map security_id → local id for exit buttons only
+    local_ids: Dict[str, int] = {}
+    try:
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT id, security_id FROM option_positions
+                WHERE status = 'OPEN' AND trade_mode = 'live' AND UPPER(symbol) = ?
+                """,
+                (sym,),
+            )
+            for row in cur.fetchall():
+                sid = str(row["security_id"] or "").strip()
+                if sid:
+                    local_ids[sid] = int(row["id"])
+    except Exception:
+        pass
+
+    rows: List[Dict[str, Any]] = []
+    for pos in snap.get("positions") or []:
+        if not isinstance(pos, dict):
+            continue
+        open_qty = _live_position_open_qty(pos)
+        if open_qty <= 0 or str(pos.get("positionType", "") or "").upper() == "CLOSED":
+            continue
+        if _infer_symbol_from_live_position(pos) != sym:
+            continue
+        entry = float(pos.get("buyAvg", 0) or pos.get("costPrice", 0) or 0)
+        u_pnl = float(pos.get("unrealizedProfit", 0) or 0)
+        mark = _dhan_mark_from_position(pos, entry, open_qty, u_pnl)
+        sec_id = str(pos.get("securityId", "") or "").strip()
+        lot_unit = max(1, _default_symbol_lot_size(sym))
+        local_id = local_ids.get(sec_id)
+        sl_v = tg_v = None
+        if local_id is not None:
+            risk = _POSITION_RISK.get(int(local_id)) or {}
+            if float(risk.get("sl") or 0) > 0:
+                sl_v = round(float(risk["sl"]), 2)
+            if float(risk.get("target") or 0) > 0:
+                tg_v = round(float(risk["target"]), 2)
+        rows.append({
+            "id": local_id if local_id is not None else f"dhan-{sec_id or len(rows)}",
+            "local_id": local_id,
+            "symbol": sym,
+            "option_type": _normalize_live_option_type(pos.get("drvOptionType")),
+            "strike": float(pos.get("drvStrikePrice", 0) or 0),
+            "security_id": sec_id,
+            "entry_ltp": round(entry, 2),
+            "current_ltp": mark,
+            "pnl": round(u_pnl, 2),
+            "realized_pnl": round(float(pos.get("realizedProfit", 0) or 0), 2),
+            "status": "OPEN",
+            "lot_size": int(open_qty),
+            "num_lots": max(1, int(round(open_qty / lot_unit))),
+            "qty": int(open_qty),
+            "trade_mode": "live",
+            "pnl_source": "dhan",
+            "source": "dhan",
+            "trading_symbol": str(pos.get("tradingSymbol", "") or "").strip(),
+            "product": str(pos.get("productType", "") or "").strip(),
+            "buy_qty": int(float(pos.get("buyQty", 0) or 0)),
+            "sell_qty": int(float(pos.get("sellQty", 0) or 0)),
+            "entry_time": None,
+            "sl": sl_v,
+            "target": tg_v,
+        })
+    rows.sort(key=lambda r: abs(float(r.get("pnl") or 0)), reverse=True)
+    return rows
+
+
+def _get_open_intelligence_position(
+    symbol: str, mode: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """Open position for strip/intelligence.
+
+    LIVE: Dhan only (buyAvg / ltp-or-derived / unrealizedProfit / netQty).
+    PAPER: local journal row.
+    """
+    trade_mode = _requested_trade_mode(mode)
+
+    if trade_mode == "live":
+        broker = _dhan_open_position_for_symbol(symbol, force=False)
+        if not broker:
+            return None
+        # Attach local id only (for exit wiring) — never overlay fake SL/target/entry/pnl
+        try:
+            with get_db() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    """
+                    SELECT id, entry_time FROM option_positions
+                    WHERE status = 'OPEN' AND trade_mode = 'live' AND UPPER(symbol) = ?
+                      AND (
+                        CAST(security_id AS TEXT) = ?
+                        OR (ABS(strike - ?) < 0.1 AND UPPER(option_type) = ?)
+                      )
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (
+                        str(symbol or "").upper(),
+                        str(broker.get("security_id") or ""),
+                        float(broker.get("strike") or 0),
+                        str(broker.get("option_type") or "").upper(),
+                    ),
+                )
+                row = cur.fetchone()
+                if row:
+                    broker["id"] = row["id"]
+                    broker["entry_time"] = row["entry_time"]
+        except Exception as e:
+            logger.debug(f"local id overlay skipped: {e}")
+        return broker
+
+    try:
+        with get_db() as conn:
+            cur = conn.cursor()
+            _ensure_option_positions_schema(cur)
+            try:
+                if _consolidate_mode_open_nets(cur, symbol=symbol, trade_mode=trade_mode):
+                    conn.commit()
+                    _save_position_risk_state()
+            except Exception:
+                pass
+            cur.execute(
+                """
+                SELECT id, symbol, option_type, strike, security_id, entry_ltp,
+                       current_ltp, entry_time, trade_mode, lot_size, num_lots, pnl
+                FROM option_positions
+                WHERE status = 'OPEN' AND UPPER(symbol) = ? AND trade_mode = ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (str(symbol or "").upper(), trade_mode),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            local = dict(row)
+            qty = int(local.get("lot_size") or 0)
+            entry = float(local.get("entry_ltp") or 0)
+            mark = float(local.get("current_ltp") or entry)
+            local["qty"] = qty
+            local["avg"] = round(entry, 2)
+            local["entry_ltp"] = round(entry, 2)
+            local["current_ltp"] = round(mark, 2)
+            local["pnl"] = round((mark - entry) * qty, 2) if entry > 0 and qty > 0 else 0.0
+            local["pnl_source"] = "local"
+            local["source"] = "local"
+            local["trade_mode"] = trade_mode
+            pid = local.get("id")
+            risk = _POSITION_RISK.get(int(pid)) if pid is not None else None
+            if isinstance(risk, dict):
+                if risk.get("sl") is not None:
+                    local["sl"] = risk.get("sl")
+                if risk.get("target") is not None:
+                    local["target"] = risk.get("target")
+            return local
+    except Exception as e:
+        logger.debug(f"intelligence open-position lookup skipped: {e}")
+        return None
+
+
+def _cleanup_stale_paper_positions() -> int:
+    """Close orphaned paper OPEN rows from prior sessions (prevents ghost HOLD in LIVE mode)."""
+    ist = IST
+    today = datetime.now(ist).strftime("%Y-%m-%d")
+    now_ist = datetime.now(ist).strftime("%Y-%m-%d %H:%M:%S")
+    closed = 0
+    try:
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT id, entry_ltp, current_ltp, lot_size, num_lots, symbol, option_type, strike
+                FROM option_positions
+                WHERE status = 'OPEN' AND trade_mode = 'paper'
+                  AND date(entry_time) < date(?)
+                ORDER BY id ASC
+                """,
+                (today,),
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+            for row in rows:
+                entry = float(row.get("entry_ltp") or 0)
+                exit_ltp = float(row.get("current_ltp") or entry or 0)
+                lot_size = int(row.get("lot_size") or 1)
+                # lot_size is already total quantity — do not multiply by num_lots
+                qty = lot_size
+                pnl = round((exit_ltp - entry) * qty, 2) if entry > 0 else 0.0
+                cur.execute(
+                    """
+                    UPDATE option_positions
+                    SET status = 'CLOSED', outcome = 'STALE_CLEANUP',
+                        exit_ltp = ?, exit_time = ?, pnl = ?
+                    WHERE id = ? AND status = 'OPEN'
+                    """,
+                    (exit_ltp, now_ist, pnl, row["id"]),
+                )
+                if cur.rowcount:
+                    closed += 1
+                    _POSITION_RISK.pop(int(row["id"]), None)
+            conn.commit()
+        if closed:
+            _save_position_risk_state()
+            logger.info(f"Closed {closed} stale paper position(s) (STALE_CLEANUP)")
+    except Exception as e:
+        logger.warning(f"Stale paper position cleanup skipped: {e}")
+    return closed
+
+
+def _get_gann_ml_vote(symbol: str, candles: list, oc_data: Optional[dict] = None) -> Dict[str, Any]:
+    """Best-effort ML timing vote; never blocks the deterministic rule engine."""
+    try:
+        import warnings
+
+        df = pd.DataFrame(candles or [])
+        if df.empty or len(df) < 220:
+            return {"available": False, "reason": "Not enough candles for ML vote"}
+        if "time" in df.columns:
+            df["timestamp"] = pd.to_datetime(df["time"], unit="s")
+            df = df.set_index("timestamp")
+        # The existing feature builder inserts many columns and emits dozens of
+        # pandas fragmentation warnings.  They are performance advice, not a
+        # prediction failure, and would otherwise flood the dashboard log.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", pd.errors.PerformanceWarning)
+            result = levels_generator.predictor.predict_direction(df, live_oc_data=oc_data or {})
+        return {
+            "available": True,
+            "direction": str(result.get("direction") or "NEUTRAL").upper(),
+            "confidence": round(float(result.get("confidence") or 0.0), 2),
+            "reason": result.get("reason") or result.get("signal_reason") or "",
+            "symbol": str(symbol or "").upper(),
+        }
+    except Exception as e:
+        logger.debug(f"ML soft vote unavailable: {e}")
+        return {"available": False, "reason": str(e)}
+
+
 _init_gann_premium_history_table()
 
 
@@ -2757,6 +4357,7 @@ async def startup_event():
     _load_kill_switch_state()  # Restore kill switch state from previous session
     _load_trading_mode_state()  # Keep LIVE/PAPER across restarts
     _load_position_risk_state()  # Keep SL/target for open positions
+    _cleanup_stale_paper_positions()
     asyncio.create_task(asyncio.to_thread(_load_lot_sizes))
     asyncio.create_task(_start_dhan_stream())
     asyncio.create_task(_option_subscription_worker())
@@ -2770,20 +4371,29 @@ async def startup_event():
     asyncio.create_task(_gann_seed_worker())
     asyncio.create_task(_gann_premium_snapshot_worker())
     asyncio.create_task(_gann_trade_alert_worker())
+    asyncio.create_task(_cockpit_telegram_worker())
     # Register Gann router state providers
     _gann_register_state(
         get_gann_seeds=lambda: _GANN_SEEDS,
         get_gann_breakeven=lambda: _GANN_BREAKEVEN,
         get_option_ltp_cache=lambda: OPTION_LTP_CACHE,
+        get_option_tick_ts=lambda: OPTION_TICK_TS,
+        get_index_quote_fn=_index_quote,
         get_oc_sec_id_meta=lambda: _oc_sec_id_meta,
         get_premium_snapshot_fn=_get_gann_premium_snapshot,
         get_premium_history_fn=_get_gann_premium_history,
+        get_open_position_fn=_get_open_intelligence_position,
+        get_ml_vote_fn=_get_gann_ml_vote,
+        get_risk_guard_fn=_kill_switch_payload,
         fetch_candles_fn=_fetch_candles,
         fetch_first_session_close_fn=_fetch_first_session_close,
         dhan_client_ref=dhan_client,
         oc_underlying=_OC_UNDERLYING,
         get_nearest_expiry_fn=_get_nearest_expiry,
         get_today_str_fn=lambda: datetime.now(IST).strftime("%Y-%m-%d"),
+        get_order_book_fn=lambda: ob_feature_extractor,
+        get_futures_context_fn=_futures_context,
+        auto_cockpit_buy_fn=_auto_cockpit_buy,
     )
 
 
@@ -3025,45 +4635,16 @@ async def _gann_premium_snapshot_worker():
 
 
 async def _news_refresh_worker():
-    """Background task: refresh news every 10 minutes, send Telegram for high-impact."""
+    """Background task: refresh news every 10 minutes (UI only — no Telegram)."""
     global _NEWS_ALERTED_URLS
     await asyncio.sleep(15)  # Let other services start first
     agent = get_news_agent()
-    logger.info("[News Worker] Started — refreshing every 10 minutes")
+    logger.info("[News Worker] Started — refreshing every 10 minutes (Telegram news alerts off)")
     while True:
         try:
-            new_high_impact = await asyncio.get_event_loop().run_in_executor(
-                None, agent._refresh
-            )
-            # Consolidated Telegram digest for new high-impact news
-            if new_high_impact:
-                unsent = [item for item in new_high_impact if item.url not in _NEWS_ALERTED_URLS]
-                if unsent:
-                    for item in unsent:
-                        _NEWS_ALERTED_URLS.add(item.url)
-
-                    # Build single consolidated message
-                    mood = agent._calculate_mood()
-                    mood_emoji = "🟢" if mood["label"] == "BULLISH" else "🔴" if mood["label"] == "BEARISH" else "⚪"
-                    lines = [
-                        f"📰 <b>Market News Digest</b>",
-                        f"",
-                        f"{mood_emoji} <b>Sentiment: {mood['label']} ({mood['score']:+.2f})</b>",
-                        f"🟢 {mood['bullish_pct']}% Bull  ⚪ {mood['neutral_pct']}% Neutral  🔴 {mood['bearish_pct']}% Bear",
-                        f"⚡ {mood['high_impact_count']} high-impact headlines",
-                        f"",
-                        f"<b>Key Headlines:</b>",
-                    ]
-                    for i, item in enumerate(unsent[:6], 1):
-                        s_emoji = "🟢" if item.sentiment == "BULLISH" else "🔴" if item.sentiment == "BEARISH" else "⚪"
-                        lines.append(f"{i}. {s_emoji} {item.title}")
-                        lines.append(f"   <i>{item.source} · {item.published}</i>")
-
-                    asyncio.create_task(_send_telegram("\n".join(lines)))
-
-                # Keep alerted URLs bounded (last 200)
-                if len(_NEWS_ALERTED_URLS) > 200:
-                    _NEWS_ALERTED_URLS = set(list(_NEWS_ALERTED_URLS)[-100:])
+            await asyncio.get_event_loop().run_in_executor(None, agent._refresh)
+            # News stays on the dashboard; Telegram digest intentionally disabled.
+            _NEWS_ALERTED_URLS.clear()
         except Exception as e:
             logger.debug(f"News refresh error: {e}")
         await asyncio.sleep(600)  # 10 minutes
@@ -3247,8 +4828,11 @@ def set_trail_pct(req: TrailSettingsReq):
     """Configure trailing SL percentage (0.0-1.0). E.g. 0.5 = trail SL at 50% of profit."""
     global _TRAILING_SL_PCT
     _TRAILING_SL_PCT = max(0.0, min(1.0, req.trail_pct))
-    logger.info(f"✓ Trailing SL: {_TRAILING_SL_PCT*100:.0f}%")
-    return {"trailing_sl_pct": _TRAILING_SL_PCT}
+    if _TRAILING_SL_PCT <= 0:
+        logger.info("✓ Auto-trail disabled")
+    else:
+        logger.info(f"✓ Trailing SL: {_TRAILING_SL_PCT*100:.0f}%")
+    return {"trailing_sl_pct": _TRAILING_SL_PCT, "auto_trail": _TRAILING_SL_PCT > 0}
 
 
 @app.get("/api/expiry-info")
@@ -3291,6 +4875,10 @@ def _persist_kill_switch(active: bool, reason: str = "", trigger_date: str = "",
 def _load_kill_switch_state() -> None:
     """Load kill switch state from DB on startup."""
     global _KILL_SWITCH_ACTIVE, _KILL_SWITCH_REASON, _KILL_SWITCH_TRIGGER_DATE, _KILL_SWITCH_CONTEXT
+    if not _KILL_SWITCH_ENABLED:
+        _KILL_SWITCH_ACTIVE = False
+        logger.info("Kill switch is operator-disabled; live entries are not blocked by it")
+        return
     try:
         conn = sqlite3.connect(DB_PATH)
         conn.execute(
@@ -3770,6 +5358,61 @@ def stats(mode: Optional[str] = Query(None)):
 
         conn.close()
 
+        ledger_source = "option_positions"
+        if trade_mode == "live":
+            try:
+                from gann.trade_analytics import list_rounds, summary_from_rounds
+
+                rounds_summary = summary_from_rounds(db_path=DB_PATH)
+                if int(rounds_summary.get("total") or 0) > 0:
+                    ledger_source = "trade_rounds"
+                    overall = {
+                        "total": rounds_summary.get("total") or 0,
+                        "wins": rounds_summary.get("wins") or 0,
+                        "losses": rounds_summary.get("losses") or 0,
+                        "total_pnl": rounds_summary.get("total_pnl") or 0,
+                        "best_trade": rounds_summary.get("best_trade"),
+                        "worst_trade": rounds_summary.get("worst_trade"),
+                    }
+                    overall_total_closed = overall["total"] or 0
+                    wr = (overall["wins"] or 0) / overall_total_closed if overall_total_closed > 0 else 0
+                    avg_win = rounds_summary.get("avg_win") or 0
+                    avg_loss = abs(rounds_summary.get("avg_loss") or 0)
+                    profit_factor = rounds_summary.get("profit_factor") or 0
+                    expectancy = rounds_summary.get("expectancy") or 0
+                    max_dd = rounds_summary.get("max_drawdown") or 0
+                    max_win_streak = rounds_summary.get("max_win_streak") or 0
+                    perf_row["avg_duration_mins"] = rounds_summary.get("avg_duration_mins")
+                    # Map rounds → recent_trades shape for UI
+                    recent_rounds = list_rounds(limit=20, offset=0, db_path=DB_PATH)
+                    recent = []
+                    for r in recent_rounds:
+                        eng = None
+                        raw_ctx = r.get("context_json")
+                        if raw_ctx:
+                            try:
+                                eng = (json.loads(raw_ctx) or {}).get("active_engine")
+                            except Exception:
+                                eng = None
+                        recent.append({
+                            "option_type": r.get("option_type"),
+                            "strike": r.get("strike"),
+                            "entry_ltp": r.get("entry_avg"),
+                            "exit_ltp": r.get("exit_avg"),
+                            "pnl": r.get("realized_pnl"),
+                            "lot_size": r.get("qty"),
+                            "entry_time": r.get("entry_time"),
+                            "exit_time": r.get("exit_time"),
+                            "symbol": r.get("symbol"),
+                            "trade_mode": "live",
+                            "outcome": r.get("outcome"),
+                            "duration_mins": None,
+                            "source": "trade_rounds",
+                            "engine": eng,
+                        })
+            except Exception as e:
+                logger.debug(f"stats trade_rounds overlay skipped: {e}")
+
         if trade_mode == "live":
             try:
                 _sync_live_positions_with_broker(force=False)
@@ -3794,14 +5437,15 @@ def stats(mode: Optional[str] = Query(None)):
                     "open_count": int(broker_snapshot.get("open_count") or 0),
                     "open_pnl": float(broker_snapshot.get("unrealized_pnl") or 0.0),
                 }
-                # Prefer broker closed book for "today recent"; keep local for continuity
-                if broker_recent:
+                # Prefer broker closed book for "today recent" only if no ledger rounds
+                if broker_recent and ledger_source != "trade_rounds":
                     recent = broker_recent[:20]
 
         today_total_closed = today["total"] or 0
 
         return {
             "mode": trade_mode,
+            "ledger_source": ledger_source,
             "today": {
                 "closed_trades": today_total_closed,
                 "wins": today["wins"] or 0,
@@ -3821,13 +5465,13 @@ def stats(mode: Optional[str] = Query(None)):
                 "realized_pnl": round(overall["total_pnl"] or 0, 2),
                 "open_trades": overall_open["open_count"] or 0,
                 "unrealized_pnl": round(overall_open["open_pnl"] or 0, 2),
-                "best_trade": round(overall["best_trade"] or 0, 2),
-                "worst_trade": round(overall["worst_trade"] or 0, 2),
+                "best_trade": round(overall["best_trade"] or 0, 2) if overall.get("best_trade") is not None else 0,
+                "worst_trade": round(overall["worst_trade"] or 0, 2) if overall.get("worst_trade") is not None else 0,
                 "avg_duration_mins": round(perf_row.get('avg_duration_mins') or 0, 1),
             },
             "performance": {
-                "avg_win": round(avg_win, 2),
-                "avg_loss": round(avg_loss, 2),
+                "avg_win": round(avg_win, 2) if avg_win else 0,
+                "avg_loss": round(avg_loss, 2) if avg_loss else 0,
                 "profit_factor": profit_factor,
                 "expectancy": expectancy,
                 "ce_trades": perf_row.get('ce_trades') or 0,
@@ -4050,7 +5694,7 @@ def market_info(
 
     # ── EMA line series for chart (last N candles) ──
     ema_lines = {}
-    for period in [20, 50, 200]:
+    for period in [5, 12, 20, 50, 200]:
         ema_s = ti.calculate_ema(df["close"], period=period).dropna()
         if len(ema_s) > 0:
             pts = []
@@ -4772,6 +6416,11 @@ def _ensure_option_positions_schema(cursor) -> None:
         ("lot_size", "INTEGER DEFAULT 1"),
         ("num_lots", "INTEGER DEFAULT 1"),
         ("trade_mode", "TEXT DEFAULT 'paper'"),
+        ("entry_order_id", "TEXT DEFAULT ''"),
+        ("exit_order_id", "TEXT DEFAULT ''"),
+        ("trading_symbol", "TEXT DEFAULT ''"),
+        ("product", "TEXT DEFAULT ''"),
+        ("context_json", "TEXT"),
     ]:
         try:
             cursor.execute(f"ALTER TABLE option_positions ADD COLUMN {col} {ddl}")
@@ -4779,6 +6428,116 @@ def _ensure_option_positions_schema(cursor) -> None:
             pass
     cursor.execute("UPDATE option_positions SET trade_mode = 'live' WHERE (trade_mode IS NULL OR TRIM(trade_mode) = '' OR trade_mode = 'paper') AND outcome = 'LIVE_EXIT'")
     cursor.execute("UPDATE option_positions SET trade_mode = 'paper' WHERE trade_mode IS NULL OR TRIM(trade_mode) = ''")
+
+
+def _find_open_net_row(
+    cursor,
+    *,
+    symbol: str,
+    option_type: str,
+    strike: float,
+    trade_mode: str,
+    security_id: int = 0,
+) -> Optional[Dict[str, Any]]:
+    """Same-mode net position key: symbol + CE/PE + strike (broker-style)."""
+    sym = str(symbol or "").upper()
+    side = str(option_type or "").upper()
+    mode = _normalize_trade_mode(trade_mode)
+    if not sym or side not in ("CE", "PE"):
+        return None
+    if int(security_id or 0) > 0:
+        cursor.execute(
+            """
+            SELECT * FROM option_positions
+            WHERE status = 'OPEN' AND trade_mode = ? AND UPPER(symbol) = ?
+              AND CAST(security_id AS TEXT) = ?
+            ORDER BY id ASC LIMIT 1
+            """,
+            (mode, sym, str(int(security_id))),
+        )
+        row = cursor.fetchone()
+        if row:
+            return dict(row)
+    cursor.execute(
+        """
+        SELECT * FROM option_positions
+        WHERE status = 'OPEN' AND trade_mode = ? AND UPPER(symbol) = ?
+          AND UPPER(option_type) = ? AND ABS(strike - ?) < 0.1
+        ORDER BY id ASC LIMIT 1
+        """,
+        (mode, sym, side, float(strike or 0)),
+    )
+    row = cursor.fetchone()
+    return dict(row) if row else None
+
+
+def _weighted_avg_entry(old_entry: float, old_units: int, add_entry: float, add_units: int) -> float:
+    ou = max(0, int(old_units or 0))
+    au = max(0, int(add_units or 0))
+    if ou + au <= 0:
+        return float(add_entry or old_entry or 0)
+    return (float(old_entry or 0) * ou + float(add_entry or 0) * au) / (ou + au)
+
+
+def _consolidate_mode_open_nets(cursor, *, symbol: str, trade_mode: str) -> int:
+    """Merge duplicate OPEN rows (same mode+strike+side) into one averaged net. Returns merges."""
+    mode = _normalize_trade_mode(trade_mode)
+    sym = str(symbol or "").upper()
+    cursor.execute(
+        """
+        SELECT id, option_type, strike, security_id, entry_ltp, current_ltp, lot_size, num_lots
+        FROM option_positions
+        WHERE status = 'OPEN' AND trade_mode = ? AND UPPER(symbol) = ?
+        ORDER BY id ASC
+        """,
+        (mode, sym),
+    )
+    rows = [dict(r) for r in cursor.fetchall()]
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for r in rows:
+        key = f"{str(r.get('option_type') or '').upper()}|{float(r.get('strike') or 0):.0f}"
+        groups.setdefault(key, []).append(r)
+    merged = 0
+    for _key, items in groups.items():
+        if len(items) < 2:
+            continue
+        keep = items[0]
+        entry = float(keep.get("entry_ltp") or 0)
+        units = int(keep.get("lot_size") or 0)
+        lots = int(keep.get("num_lots") or 1)
+        mark = float(keep.get("current_ltp") or entry)
+        for extra in items[1:]:
+            eu = int(extra.get("lot_size") or 0)
+            el = int(extra.get("num_lots") or 1)
+            ee = float(extra.get("entry_ltp") or 0)
+            em = float(extra.get("current_ltp") or ee)
+            if eu <= 0:
+                continue
+            entry = _weighted_avg_entry(entry, units, ee, eu)
+            units += eu
+            lots += el
+            if em > 0:
+                mark = em
+            cursor.execute(
+                """
+                UPDATE option_positions
+                SET status = 'CLOSED', outcome = 'NET_MERGE', exit_ltp = ?, exit_time = ?, pnl = 0
+                WHERE id = ? AND status = 'OPEN'
+                """,
+                (em or ee, datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"), int(extra["id"])),
+            )
+            _POSITION_RISK.pop(int(extra["id"]), None)
+            merged += 1
+        pnl = round((mark - entry) * units, 2) if entry > 0 and units > 0 else 0.0
+        cursor.execute(
+            """
+            UPDATE option_positions
+            SET entry_ltp = ?, lot_size = ?, num_lots = ?, current_ltp = ?, pnl = ?
+            WHERE id = ?
+            """,
+            (round(entry, 2), units, max(1, lots), round(mark, 2), pnl, int(keep["id"])),
+        )
+    return merged
 
 
 def _init_positions_table():
@@ -4844,43 +6603,129 @@ def _init_live_trade_journal_table():
 
 _init_positions_table()
 _init_live_trade_journal_table()
+try:
+    from gann.trade_analytics import init_trade_ledger as _init_trade_ledger
+
+    _init_trade_ledger(DB_PATH)
+except Exception as _ledger_err:
+    logger.debug(f"trade ledger init skipped: {_ledger_err}")
 
 
 @app.post("/api/enter-position")
 def enter_position(req: EnterPositionReq):
-    """Log a new option position entry (internal tracking only)."""
+    """Open or average into same-mode net position (broker-style). Never mixes paper/live."""
     ist = IST
     now_ist = datetime.now(ist).strftime('%Y-%m-%d %H:%M:%S')
-    trade_mode = _normalize_trade_mode(req.trade_mode)
+    # Prefer explicit req mode; fall back to global toggle — still never cross books
+    trade_mode = _normalize_trade_mode(req.trade_mode or _TRADING_MODE)
 
     _refresh_kill_switch_state_for_today()
-    if trade_mode == "live" and _KILL_SWITCH_ACTIVE:
+    if trade_mode == "live" and _KILL_SWITCH_ENABLED and _KILL_SWITCH_ACTIVE:
         raise HTTPException(status_code=403, detail=_kill_switch_http_detail())
 
+    tag = "manual_paper" if trade_mode == "paper" else "manual_live"
+    ctx = _snapshot_entry_context(req.symbol, tag=tag)
+    ctx_json = json.dumps(ctx, default=str)
+
     conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
     _ensure_option_positions_schema(cursor)
 
+    add_units = max(1, int(req.lot_size or 1))
+    add_lots = max(1, int(req.num_lots or 1))
+    add_entry = float(req.entry_ltp or 0)
+    existing = _find_open_net_row(
+        cursor,
+        symbol=req.symbol,
+        option_type=req.option_type,
+        strike=float(req.strike or 0),
+        trade_mode=trade_mode,
+        security_id=int(req.security_id or 0),
+    )
+
+    if existing:
+        old_units = int(existing.get("lot_size") or 0) or add_units
+        old_lots = int(existing.get("num_lots") or 1)
+        old_entry = float(existing.get("entry_ltp") or add_entry)
+        new_units = old_units + add_units
+        new_lots = old_lots + add_lots
+        new_entry = _weighted_avg_entry(old_entry, old_units, add_entry, add_units)
+        mark = (
+            OPTION_LTP_CACHE.get(str(existing.get("security_id") or req.security_id or 0))
+            or add_entry
+        )
+        pnl = round((float(mark) - new_entry) * new_units, 2)
+        pos_id = int(existing["id"])
+        cursor.execute(
+            """
+            UPDATE option_positions
+            SET entry_ltp = ?, lot_size = ?, num_lots = ?, current_ltp = ?, pnl = ?,
+                security_id = CASE WHEN ? > 0 THEN ? ELSE security_id END
+            WHERE id = ? AND status = 'OPEN' AND trade_mode = ?
+            """,
+            (
+                round(new_entry, 2), new_units, new_lots, float(mark), pnl,
+                int(req.security_id or 0), int(req.security_id or 0),
+                pos_id, trade_mode,
+            ),
+        )
+        conn.commit()
+        conn.close()
+        logger.info(
+            f"✓ Position AVERAGED ({trade_mode}): {req.option_type} {req.strike} "
+            f"+{add_lots} @ {add_entry} → Avg {new_entry:.2f} x{new_lots} | ID:{pos_id}"
+        )
+        _register_entry_contract(req.security_id, req.symbol, req.strike, req.option_type, add_entry)
+        if _event_loop:
+            msg = (
+                f"📈 <b>POSITION ADDED</b> ({trade_mode.upper()})\n"
+                f"{req.option_type} {req.strike} +{add_lots}\n"
+                f"Fill: ₹{add_entry} → Avg: ₹{new_entry:.2f} | Qty: {new_units}"
+            )
+            asyncio.run_coroutine_threadsafe(_send_telegram(msg), _event_loop)
+        return {
+            "id": pos_id,
+            "status": "OPEN",
+            "trade_mode": trade_mode,
+            "entry_ltp": round(new_entry, 2),
+            "lot_size": new_units,
+            "num_lots": new_lots,
+            "current_ltp": float(mark),
+            "pnl": pnl,
+            "averaged": True,
+            "message": (
+                f"{req.option_type} {req.strike} averaged @ {new_entry:.2f} "
+                f"(+{add_lots} lots) x{new_lots}"
+            ),
+        }
+
     cursor.execute("""
-        INSERT INTO option_positions (symbol, option_type, strike, security_id, entry_ltp, entry_time, current_ltp, lot_size, num_lots, status, trade_mode)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)
-    """, (req.symbol.upper(), req.option_type.upper(), req.strike, req.security_id, req.entry_ltp, now_ist, req.entry_ltp, req.lot_size, req.num_lots, trade_mode))
+        INSERT INTO option_positions (symbol, option_type, strike, security_id, entry_ltp, entry_time, current_ltp, lot_size, num_lots, status, trade_mode, context_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)
+    """, (req.symbol.upper(), req.option_type.upper(), req.strike, req.security_id, req.entry_ltp, now_ist, req.entry_ltp, add_units, add_lots, trade_mode, ctx_json))
     pos_id = cursor.lastrowid
     conn.commit()
     conn.close()
 
-    logger.info(f"✓ Position ENTERED: {req.option_type} {req.strike} @ {req.entry_ltp} x{req.num_lots} lots (size:{req.lot_size}) | ID:{pos_id}")
+    logger.info(f"✓ Position ENTERED ({trade_mode}): {req.option_type} {req.strike} @ {req.entry_ltp} x{add_lots} lots (size:{add_units}) | ID:{pos_id}")
 
-    # Ensure this position's security_id is subscribed on Dhan WS for live ticks
     _register_entry_contract(req.security_id, req.symbol, req.strike, req.option_type, req.entry_ltp)
 
-    # Send Telegram notification for new entry
     if _event_loop:
-        msg = f"📈 <b>POSITION ENTERED</b>\n{req.option_type} {req.strike} x{req.num_lots}\nEntry: ₹{req.entry_ltp} | Size: {req.lot_size}"
+        msg = f"📈 <b>POSITION ENTERED</b> ({trade_mode.upper()})\n{req.option_type} {req.strike} x{add_lots}\nEntry: ₹{req.entry_ltp} | Size: {add_units}"
         asyncio.run_coroutine_threadsafe(_send_telegram(msg), _event_loop)
 
-    return {"id": pos_id, "status": "OPEN", "trade_mode": trade_mode, "lot_size": req.lot_size, "num_lots": req.num_lots, "message": f"{req.option_type} {req.strike} entered @ {req.entry_ltp} x{req.num_lots}"}
-
+    return {
+        "id": pos_id,
+        "status": "OPEN",
+        "trade_mode": trade_mode,
+        "entry_ltp": float(req.entry_ltp),
+        "lot_size": add_units,
+        "num_lots": add_lots,
+        "averaged": False,
+        "message": f"{req.option_type} {req.strike} entered @ {req.entry_ltp} x{add_lots}",
+    }
 
 @app.post("/api/add-to-position")
 def add_to_position(req: AddToPositionReq):
@@ -4935,6 +6780,95 @@ def add_to_position(req: AddToPositionReq):
     }
 
 
+def _snapshot_entry_context(symbol: str, *, tag: str = "") -> Dict[str, Any]:
+    """Best-effort cockpit/engine snapshot for analytics context_json."""
+    try:
+        from gann import signal_orchestrator
+        from gann.trade_analytics import snapshot_trade_context
+
+        pkt = signal_orchestrator.get_last_packet(str(symbol or "").upper()) or {}
+        ck = pkt.get("cockpit") if isinstance(pkt.get("cockpit"), dict) else {}
+        return snapshot_trade_context(
+            active_engine=str(pkt.get("active_engine") or ck.get("active_engine") or ""),
+            cockpit=ck,
+            packet=pkt,
+            tag=tag,
+        )
+    except Exception as e:
+        logger.debug(f"entry context snapshot skipped: {e}")
+        return {"tag": tag, "error": str(e)}
+
+
+def _attach_exit_analytics(
+    pos: Dict[str, Any],
+    *,
+    outcome: str,
+    exit_order_id: str = "",
+    exit_ltp: Optional[float] = None,
+    exit_time: str = "",
+    pnl: Optional[float] = None,
+) -> None:
+    """Stamp exit order id on position and enrich matching trade_round.
+
+    Paper positions also get a source=paper trade_rounds row.
+    """
+    try:
+        from gann.trade_analytics import attach_context_to_round, record_paper_round
+
+        pid = int(pos.get("id") or 0)
+        if pid and exit_order_id:
+            with get_db(commit=True) as conn:
+                conn.execute(
+                    "UPDATE option_positions SET exit_order_id = ? WHERE id = ?",
+                    (str(exit_order_id), pid),
+                )
+        ctx = None
+        raw = pos.get("context_json")
+        if isinstance(raw, str) and raw.strip():
+            try:
+                ctx = json.loads(raw)
+            except Exception:
+                ctx = {"raw": raw}
+        elif isinstance(raw, dict):
+            ctx = raw
+
+        mode = _normalize_trade_mode(pos.get("trade_mode"))
+        if mode == "paper":
+            qty = int(pos.get("lot_size") or 0) or max(1, int(pos.get("num_lots") or 1))
+            entry = float(pos.get("entry_ltp") or 0)
+            xltp = float(exit_ltp if exit_ltp is not None else (pos.get("exit_ltp") or entry))
+            xpnl = float(pnl if pnl is not None else (xltp - entry) * qty)
+            record_paper_round(
+                position_id=pid or None,
+                symbol=str(pos.get("symbol") or ""),
+                option_type=str(pos.get("option_type") or ""),
+                strike=float(pos.get("strike") or 0),
+                qty=qty,
+                entry_avg=entry,
+                exit_avg=xltp,
+                entry_time=str(pos.get("entry_time") or ""),
+                exit_time=str(exit_time or pos.get("exit_time") or ""),
+                realized_pnl=xpnl,
+                outcome=str(outcome or ""),
+                security_id=str(pos.get("security_id") or ""),
+                trading_symbol=str(pos.get("trading_symbol") or ""),
+                context=ctx,
+                db_path=DB_PATH,
+            )
+        else:
+            attach_context_to_round(
+                position_id=pid or None,
+                entry_order_id=str(pos.get("entry_order_id") or ""),
+                exit_order_id=str(exit_order_id or pos.get("exit_order_id") or ""),
+                security_id=str(pos.get("security_id") or ""),
+                outcome=str(outcome or ""),
+                context=ctx,
+                db_path=DB_PATH,
+            )
+    except Exception as e:
+        logger.debug(f"exit analytics attach skipped: {e}")
+
+
 @app.post("/api/exit-position")
 def exit_position(req: ExitPositionReq):
     """Exit a position fully or partially. exit_qty=0 means exit all."""
@@ -4980,6 +6914,10 @@ def exit_position(req: ExitPositionReq):
         conn.close()
         _POSITION_RISK.pop(req.position_id, None)  # Clean up risk tracking
         _save_position_risk_state()
+        _link_intelligence_trade_outcome(pos, exit_ltp, "MANUAL_EXIT", pnl)
+        _attach_exit_analytics(
+            pos, outcome="MANUAL_EXIT", exit_ltp=exit_ltp, exit_time=now_ist, pnl=pnl
+        )
         logger.info(f"✓ Position FULL EXIT: ID:{req.position_id} | {pos['option_type']} {pos['strike']} x{total_num_lots} | Exit: {exit_ltp} | P&L: ₹{pnl:.2f}")
         if _event_loop:
             emoji = '✅' if pnl >= 0 else '❌'
@@ -5011,50 +6949,99 @@ def exit_position(req: ExitPositionReq):
         }
 
 
+@app.get("/api/intelligence/context")
+def intelligence_context(
+    symbol: str = Query("NIFTY"),
+    mode: Optional[str] = Query("live"),
+):
+    """Sanitized snapshot for external LLMs (paste into ChatGPT / Cursor).
+
+    No secrets. Read-only decision support — never places orders.
+    """
+    from gann import signal_orchestrator
+    from gann.intelligence_context import build_intelligence_context
+
+    sym = str(symbol or "NIFTY").upper()
+    trade_mode = _requested_trade_mode(mode)
+    pkt = signal_orchestrator.get_last_packet(sym) or {}
+    pos = None
+    try:
+        pos = _get_open_intelligence_position(sym, trade_mode)
+    except Exception as exc:
+        logger.warning(f"intelligence_context position read failed: {exc}")
+    cpr = None
+    if isinstance(pkt.get("cpr_rules"), dict):
+        cpr = pkt["cpr_rules"]
+    elif isinstance(pkt.get("playbook_detail"), dict):
+        cpr = {"stage": pkt.get("cpr_stage"), "structure": {}}
+    ctx = build_intelligence_context(
+        symbol=sym,
+        live_signal=pkt if isinstance(pkt, dict) else {},
+        decision=None,
+        open_position=pos if isinstance(pos, dict) else None,
+        cpr_rules=cpr,
+    )
+    ctx["mode"] = trade_mode
+    ctx["available"] = bool(pkt) or bool(pos)
+    return ctx
+
+
 @app.get("/api/active-positions")
 def active_positions(symbol: str = Query("NIFTY"), mode: Optional[str] = Query(None)):
-    """Return all open positions for a symbol."""
-    trade_mode = _requested_trade_mode(mode)
-    def _fetch_open_rows() -> list:
-        with get_db() as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT id, symbol, option_type, strike, security_id, entry_ltp, entry_time,
-                       current_ltp, pnl, status, lot_size, num_lots, trade_mode
-                FROM option_positions
-                WHERE UPPER(symbol) = ? AND status = 'OPEN' AND trade_mode = ?
-                ORDER BY id ASC
-            """, (symbol.upper(), trade_mode))
-            return [dict(r) for r in cursor.fetchall()]
+    """Return all open positions for a symbol.
 
-    rows = _fetch_open_rows()
+    LIVE mode → Dhan positions API only (buyAvg / unrealizedProfit / netQty).
+    PAPER mode → local journal.
+    """
+    trade_mode = _requested_trade_mode(mode)
 
     if trade_mode == "live" and dhan_order_client is not None:
         try:
-            _sync_live_positions_with_broker(force=True)
-            rows = _fetch_open_rows()
-            live_resp = _get_live_positions_snapshot(force=False)
-            if live_resp.get("success"):
-                broker_open_sec_ids = _broker_open_security_ids(live_resp.get("positions", []) or [])
-                rows = [
-                    row for row in rows
-                    if not str(row.get("security_id", "") or "").strip()
-                    or str(row.get("security_id", "") or "").strip() in broker_open_sec_ids
-                ]
+            rows = _dhan_open_rows_for_symbol(symbol, force=True)
+            return {
+                "symbol": symbol.upper(),
+                "mode": "live",
+                "source": "dhan",
+                "positions": rows,
+            }
         except Exception as e:
-            logger.debug(f"active_positions sync skipped: {e}")
+            logger.warning(f"active_positions Dhan fetch failed: {e}")
+            raise HTTPException(status_code=502, detail=f"Dhan positions unavailable: {e}")
 
-    # Update current_ltp and pnl (lot-based) for each position
+    with get_db() as conn:
+        cursor = conn.cursor()
+        _ensure_option_positions_schema(cursor)
+        # Collapse duplicate same-strike OPEN rows in this mode only
+        try:
+            if _consolidate_mode_open_nets(cursor, symbol=symbol, trade_mode=trade_mode):
+                conn.commit()
+                _save_position_risk_state()
+        except Exception as e:
+            logger.debug(f"net consolidate skipped: {e}")
+        cursor.execute("""
+            SELECT id, symbol, option_type, strike, security_id, entry_ltp, entry_time,
+                   current_ltp, pnl, status, lot_size, num_lots, trade_mode
+            FROM option_positions
+            WHERE UPPER(symbol) = ? AND status = 'OPEN' AND trade_mode = ?
+            ORDER BY id ASC
+        """, (symbol.upper(), trade_mode))
+        rows = [dict(r) for r in cursor.fetchall()]
+
     for row in rows:
-        lot = row.get("lot_size") or 1
+        lot = int(row.get("lot_size") or 1)
         if not row.get("num_lots"):
             row["num_lots"] = 1
-        if row["current_ltp"] is not None:
-            row["pnl"] = round((row["current_ltp"] - row["entry_ltp"]) * lot, 2)
-        else:
-            row["pnl"] = 0
+        entry = float(row.get("entry_ltp") or 0)
+        mark = float(row["current_ltp"]) if row.get("current_ltp") is not None else entry
+        row["current_ltp"] = mark
+        row["entry_ltp"] = entry
+        row["avg"] = round(entry, 2)
+        row["qty"] = lot
+        row["pnl"] = round((mark - entry) * lot, 2) if entry > 0 else 0
+        row["source"] = "local"
+        row["trade_mode"] = trade_mode
 
-    return {"symbol": symbol.upper(), "mode": trade_mode, "positions": rows}
+    return {"symbol": symbol.upper(), "mode": trade_mode, "source": "local", "positions": rows}
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -5126,6 +7113,64 @@ def get_live_funds():
     return dhan_order_client.get_funds()
 
 
+class MarginCalcReq(BaseModel):
+    security_id: str
+    exchange_segment: str = "NSE_FNO"
+    transaction_type: str = "BUY"
+    quantity: int = 1
+    product_type: str = "INTRADAY"
+    price: float = 0
+    trigger_price: float = 0
+
+
+@app.post("/api/live/margin")
+def post_live_margin(req: MarginCalcReq):
+    """Dhan margin calculator for a proposed BUY/SELL (qty = total contracts)."""
+    if dhan_order_client is None:
+        raise HTTPException(status_code=503, detail="Live trading not available")
+    if not req.security_id:
+        raise HTTPException(status_code=400, detail="security_id required")
+    if int(req.quantity or 0) <= 0:
+        raise HTTPException(status_code=400, detail="quantity must be > 0")
+    if float(req.price or 0) <= 0:
+        raise HTTPException(status_code=400, detail="price must be > 0")
+    result = dhan_order_client.calculate_margin(
+        security_id=str(req.security_id),
+        exchange_segment=str(req.exchange_segment or "NSE_FNO"),
+        transaction_type=str(req.transaction_type or "BUY"),
+        quantity=int(req.quantity),
+        product_type=str(req.product_type or "INTRADAY"),
+        price=float(req.price),
+        trigger_price=float(req.trigger_price or 0),
+    )
+    return result
+
+
+def _existing_open_live_position(cursor, *, symbol: str, option_type: str, strike: float, security_id: int):
+    """Return id of an already-open live row for this contract, if any.
+
+    SQLite datetime('now') is UTC while entry_time is IST, so a 10-second
+    window on datetime('now') never matched and duplicate CE/PE rows slipped in.
+    """
+    cursor.execute(
+        """
+        SELECT id FROM option_positions
+        WHERE status = 'OPEN' AND trade_mode = 'live'
+          AND (
+            (security_id IS NOT NULL AND security_id = ?)
+            OR (UPPER(symbol) = ? AND UPPER(option_type) = ? AND ABS(strike - ?) < 0.1)
+          )
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (int(security_id or 0), str(symbol or "").upper(), str(option_type or "").upper(), float(strike or 0)),
+    )
+    row = cursor.fetchone()
+    if not row:
+        return None
+    return int(row[0] if not isinstance(row, sqlite3.Row) else row["id"])
+
+
 @app.post("/api/live/confirm-fill")
 def confirm_fill(req: ConfirmFillReq):
     """
@@ -5144,30 +7189,38 @@ def confirm_fill(req: ConfirmFillReq):
     lot_size_per_lot = _resolve_order_lot_size(req.symbol, req.security_id, req.lot_size_per_lot)
     num_lots = max(1, req.traded_qty // lot_size_per_lot) if lot_size_per_lot > 0 else 1
     total_qty = req.traded_qty if req.traded_qty > 0 else lot_size_per_lot
+    ctx_json = None
+    try:
+        ctx_json = json.dumps(_snapshot_entry_context(req.symbol, tag="confirm_fill"), default=str)
+    except Exception:
+        ctx_json = None
 
     with get_db(commit=True) as conn:
         cursor = conn.cursor()
-        # Avoid duplicate — check if order_id already created a position (via tag or recent entry)
-        cursor.execute(
-            "SELECT id FROM option_positions WHERE security_id = ? AND entry_time = ? AND status = 'OPEN'",
-            (int(req.security_id), now_ist),
+        _ensure_option_positions_schema(cursor)
+        existing_id = _existing_open_live_position(
+            cursor,
+            symbol=req.symbol,
+            option_type=req.option_type,
+            strike=req.strike,
+            security_id=int(req.security_id),
         )
-        # Use a broader recent-duplicate check (within last 10s, same strike+type)
-        cursor.execute(
-            """SELECT id FROM option_positions
-               WHERE security_id = ? AND option_type = ? AND strike = ? AND status = 'OPEN' AND trade_mode = 'live'
-               AND entry_time >= datetime('now', '-10 seconds')""",
-            (int(req.security_id), req.option_type.upper(), req.strike),
-        )
-        if cursor.fetchone():
-            return {"success": True, "duplicate": True, "message": "Position already exists"}
+        if existing_id:
+            return {
+                "success": True,
+                "duplicate": True,
+                "position_id": existing_id,
+                "message": "Position already exists",
+            }
 
         cursor.execute(
             """INSERT INTO option_positions
-               (symbol, option_type, strike, security_id, entry_ltp, entry_time, current_ltp, lot_size, num_lots, status, trade_mode)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'live')""",
+               (symbol, option_type, strike, security_id, entry_ltp, entry_time, current_ltp,
+                lot_size, num_lots, status, trade_mode, entry_order_id, context_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'live', ?, ?)""",
             (req.symbol.upper(), req.option_type.upper(), req.strike,
-             int(req.security_id), round(fill_price, 2), now_ist, round(fill_price, 2), total_qty, num_lots),
+             int(req.security_id), round(fill_price, 2), now_ist, round(fill_price, 2),
+             total_qty, num_lots, str(req.order_id or ""), ctx_json),
         )
         position_id = cursor.lastrowid
 
@@ -5197,6 +7250,459 @@ def confirm_fill(req: ConfirmFillReq):
     return {"success": True, "position_id": position_id, "fill_price": fill_price}
 
 
+def _set_auto_cockpit_risk(
+    position_id: int,
+    *,
+    sl: float,
+    target: float,
+    auto_target_exit: bool = True,
+) -> Dict[str, Any]:
+    """Persist ticket SL/target for an auto-entered live position."""
+    pid = int(position_id)
+    existing = dict(_POSITION_RISK.get(pid, {}) or {})
+    existing.pop("trailing_sl", None)
+    existing["sl"] = round(float(sl), 2)
+    existing["target"] = round(float(target), 2)
+    existing["auto_target_exit"] = bool(auto_target_exit)
+    existing["source"] = "auto_cockpit"
+    existing["sl_source"] = "auto_cockpit"
+    existing["sl_manual"] = False
+    existing["sl_updated_at"] = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
+    existing.setdefault("trail_high", existing.get("sl") or 0.0)
+    existing.setdefault("pending_high", 0.0)
+    existing.setdefault("high_streak", 0)
+    existing.setdefault("first_step_done", False)
+    existing["trail_armed"] = False
+    _POSITION_RISK[pid] = existing
+    _save_position_risk_state()
+    logger.info(
+        f"Auto cockpit risk: Pos {pid} | SL ₹{existing['sl']} | Target ₹{existing['target']} "
+        f"| auto_target_exit={auto_target_exit}"
+    )
+    return existing
+
+
+def _place_paper_cockpit_order(
+    *,
+    security_id: str,
+    quantity: int,
+    symbol: str,
+    option_type: str,
+    strike: float,
+    lot_size_per_lot: int,
+    tag: str = "auto_cockpit_paper",
+    num_lots: int = 1,
+    trade_mode: str = "paper",
+    fill_price: float = 0.0,
+) -> Dict[str, Any]:
+    """Simulate fill into local paper position store (same play-out as live)."""
+    ist = IST
+    now_ist = datetime.now(ist).strftime("%Y-%m-%d %H:%M:%S")
+    lot_unit = max(1, int(lot_size_per_lot or _resolve_order_lot_size(symbol, security_id, 0) or 1))
+    lots = max(1, int(num_lots or 1))
+    qty = max(int(quantity or 0), lot_unit * lots)
+    if qty < lot_unit:
+        qty = lot_unit * lots
+    fill = float(fill_price or 0)
+    if fill <= 0:
+        fill = 0.05
+    ctx_json = None
+    try:
+        ctx_json = json.dumps(
+            _snapshot_entry_context(symbol, tag=tag or "auto_cockpit_paper"),
+            default=str,
+        )
+    except Exception:
+        ctx_json = None
+    with get_db(commit=True) as conn:
+        cursor = conn.cursor()
+        _ensure_option_positions_schema(cursor)
+        cursor.execute(
+            """INSERT INTO option_positions
+               (symbol, option_type, strike, security_id, entry_ltp, entry_time, current_ltp,
+                lot_size, num_lots, status, trade_mode, context_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'paper', ?)""",
+            (
+                str(symbol).upper(),
+                str(option_type).upper(),
+                float(strike),
+                int(security_id) if str(security_id).isdigit() else 0,
+                round(fill, 2),
+                now_ist,
+                round(fill, 2),
+                qty,
+                lots,
+                ctx_json,
+            ),
+        )
+        position_id = cursor.lastrowid
+    logger.info(
+        f"📄 Paper auto cockpit: {option_type} {strike} @ ₹{fill} x{lots} | PosID:{position_id} | tag={tag}"
+    )
+    try:
+        _register_entry_contract(security_id, symbol, strike, option_type, fill)
+    except Exception:
+        pass
+    return {
+        "success": True,
+        "order_status": "TRADED",
+        "position_id": position_id,
+        "fill_price": round(fill, 2),
+        "avg_traded_price": round(fill, 2),
+        "traded_qty": qty,
+        "trade_mode": "paper",
+        "order_id": f"paper-{position_id}",
+    }
+
+
+def _place_auto_cockpit_order(
+    *,
+    security_id: str,
+    quantity: int,
+    symbol: str,
+    option_type: str,
+    strike: float,
+    lot_size_per_lot: int,
+    tag: str = "auto_cockpit",
+    num_lots: int = 1,
+    trade_mode: str = "live",
+    fill_price: float = 0.0,
+    order_type: str = "LIMIT",
+    price: float = 0.0,
+) -> Dict[str, Any]:
+    """Place LIMIT buy at Gann root (fill_price/price) and poll until filled/rejected.
+
+    MARKET is only used if no positive limit price is provided (should not happen
+    on the auto cockpit path).
+    """
+    if str(trade_mode or "").lower() != "live":
+        return _place_paper_cockpit_order(
+            security_id=security_id,
+            quantity=quantity,
+            symbol=symbol,
+            option_type=option_type,
+            strike=strike,
+            lot_size_per_lot=lot_size_per_lot,
+            tag=tag or "auto_cockpit_paper",
+            num_lots=num_lots,
+            trade_mode="paper",
+            fill_price=fill_price,
+        )
+    limit_px = float(price or fill_price or 0)
+    otype = str(order_type or "LIMIT").upper()
+    if limit_px <= 0:
+        # Safety: refuse blind MARKET on auto path — root missing
+        logger.warning("Auto cockpit refused MARKET — no Gann root limit price")
+        return {
+            "success": False,
+            "order_status": "FAILED",
+            "error": "no_gann_root_limit",
+        }
+    otype = "LIMIT"
+    exch = "BSE_FNO" if str(symbol).upper() == "SENSEX" else "NSE_FNO"
+    req = LiveOrderReq(
+        security_id=str(security_id),
+        exchange_segment=exch,
+        transaction_type="BUY",
+        quantity=int(quantity),
+        order_type=otype,
+        product_type="INTRA",
+        price=round(limit_px, 2),
+        symbol=str(symbol).upper(),
+        option_type=str(option_type).upper(),
+        strike=float(strike),
+        lot_size_per_lot=int(lot_size_per_lot or 0),
+        tag=tag,
+    )
+    result = place_live_order(req)
+    status = str(result.get("order_status") or "").upper()
+    order_id = result.get("order_id")
+    result["requested_price"] = round(limit_px, 2)
+    result["order_type"] = otype
+
+    # Extra polls when first response is still working (~20s for LIMIT pullback fill)
+    if status in ("PENDING", "TRANSIT") and order_id and dhan_order_client is not None:
+        for _ in range(40):
+            time.sleep(0.5)
+            st = dhan_order_client.get_order_by_id(str(order_id))
+            if not st.get("success"):
+                continue
+            status = str(st.get("order_status") or status).upper()
+            avg = float(st.get("avg_traded_price") or 0)
+            traded = int(st.get("traded_qty") or 0)
+            result["order_status"] = status
+            result["avg_traded_price"] = avg
+            result["traded_qty"] = traded
+            if status == "TRADED" and not result.get("position_id") and avg > 0:
+                confirm = confirm_fill(
+                    ConfirmFillReq(
+                        order_id=str(order_id),
+                        security_id=str(security_id),
+                        symbol=str(symbol).upper(),
+                        option_type=str(option_type).upper(),
+                        strike=float(strike),
+                        fill_price=avg,
+                        traded_qty=traded or int(quantity),
+                        lot_size_per_lot=int(lot_size_per_lot or 0),
+                        exchange_segment=exch,
+                    )
+                )
+                result["position_id"] = confirm.get("position_id")
+                result["fill_price"] = avg
+                result["success"] = True
+                break
+            if status == "TRADED" and avg <= 0:
+                continue  # wait for avg price
+            if status in ("REJECTED", "CANCELLED", "FAILED"):
+                break
+
+    if result.get("avg_traded_price") and not result.get("fill_price"):
+        result["fill_price"] = result.get("avg_traded_price")
+    return result
+
+
+def _auto_cockpit_buy(
+    *,
+    symbol: str,
+    live_signal: Dict[str, Any],
+    oc_data: Optional[Dict[str, Any]] = None,
+    has_open_position: bool = False,
+) -> Dict[str, Any]:
+    """Hook from gann order-blocks: cockpit BUY → paper or live + ticket risk."""
+    from gann import a_zone, auto_live_entry
+
+    _refresh_kill_switch_state_for_today()
+    if _KILL_SWITCH_ENABLED and _KILL_SWITCH_ACTIVE:
+        return {"attempted": False, "reason": "kill_switch"}
+
+    is_live = _TRADING_MODE == "live"
+    if is_live and dhan_order_client is None:
+        return {"attempted": False, "reason": "no_dhan_client"}
+
+    bal = 0.0
+    funds_raw = None
+    if dhan_order_client is not None:
+        try:
+            funds_raw = dhan_order_client.get_funds() or {}
+            bal = float(funds_raw.get("available_balance") or 0)
+        except Exception:
+            bal = 0.0
+
+    # Pre-attach funds snapshot for cockpit strip (even if auto disabled / no BUY)
+    try:
+        ck = live_signal.get("cockpit") if isinstance(live_signal, dict) else {}
+        ticket = (ck or {}).get("ticket") if isinstance(ck, dict) else {}
+        cand = (ck or {}).get("candidate") if isinstance(ck, dict) else {}
+        premium = float(
+            (ticket or {}).get("entry")
+            or (ticket or {}).get("mark")
+            or ((ck or {}).get("candidate") or {}).get("premium")
+            or 0
+        )
+        lot_size = int((ticket or {}).get("lot_size") or auto_live_entry.default_lot_units(symbol))
+        lots = max(1, int((ticket or {}).get("recommended_lots") or 1))
+        # #region agent log
+        try:
+            import json as _json, time as _time
+            raw = (funds_raw or {}).get("raw") if isinstance(funds_raw, dict) else None
+            with open("/Users/akash/Documents/Nifty-OB/.cursor/debug-d4f40f.log", "a") as _f:
+                _f.write(_json.dumps({
+                    "sessionId": "d4f40f",
+                    "hypothesisId": "B_C_D",
+                    "location": "app.py:_auto_cockpit_buy",
+                    "message": "pre funds_check inputs",
+                    "data": {
+                        "symbol": symbol,
+                        "trading_mode": _TRADING_MODE,
+                        "bal": bal,
+                        "premium_used": premium,
+                        "ticket_entry": (ticket or {}).get("entry"),
+                        "ticket_mark": (ticket or {}).get("mark"),
+                        "cand_premium": (cand or {}).get("premium"),
+                        "lot_size": lot_size,
+                        "lots": lots,
+                        "funds_success": (funds_raw or {}).get("success"),
+                        "raw_availabelBalance": (raw or {}).get("availabelBalance") if isinstance(raw, dict) else None,
+                        "raw_availableBalance": (raw or {}).get("availableBalance") if isinstance(raw, dict) else None,
+                        "raw_sodLimit": (raw or {}).get("sodLimit") if isinstance(raw, dict) else None,
+                        "raw_keys": list(raw.keys())[:20] if isinstance(raw, dict) else None,
+                    },
+                    "timestamp": int(_time.time() * 1000),
+                }) + "\n")
+        except Exception:
+            pass
+        # #endregion
+        funds = a_zone.funds_check(
+            available_balance=bal,
+            premium_ltp=premium,
+            lot_size=lot_size,
+            num_lots=lots,
+        )
+        if isinstance(live_signal, dict):
+            live_signal["funds"] = funds
+            if isinstance(live_signal.get("cockpit"), dict):
+                from gann.cockpit_view import apply_funds_to_cockpit
+                apply_funds_to_cockpit(live_signal["cockpit"], funds)
+                # #region agent log
+                try:
+                    import json as _json, time as _time
+                    _ck = live_signal["cockpit"]
+                    _fr = next((r for r in (_ck.get("rules") or []) if r.get("id") == "funds"), None)
+                    with open("/Users/akash/Documents/Nifty-OB/.cursor/debug-d4f40f.log", "a") as _f:
+                        _f.write(_json.dumps({
+                            "sessionId": "d4f40f",
+                            "runId": "post-fix",
+                            "hypothesisId": "F_rules",
+                            "location": "app.py:_auto_cockpit_buy",
+                            "message": "rules after apply_funds",
+                            "data": {
+                                "funds_ok": funds.get("ok"),
+                                "shortfall": funds.get("shortfall"),
+                                "rule_ok": (_fr or {}).get("ok"),
+                                "rule_detail": (_fr or {}).get("detail"),
+                                "decision": _ck.get("decision"),
+                                "rules_passed": _ck.get("rules_passed"),
+                                "rules_total": _ck.get("rules_total"),
+                            },
+                            "timestamp": int(_time.time() * 1000),
+                        }) + "\n")
+                except Exception:
+                    pass
+                # #endregion
+    except Exception:
+        funds = None
+
+    out = auto_live_entry.maybe_enter(
+        live_signal,
+        symbol=symbol,
+        oc_data=oc_data,
+        has_open_position=has_open_position,
+        trading_live=is_live,
+        available_balance=bal,
+        require_funds=is_live,  # paper always allowed; live blocked if shortfall
+        place_order=_place_auto_cockpit_order,
+        set_risk=lambda pid, sl, target, auto_target_exit=True: _set_auto_cockpit_risk(
+            pid, sl=sl, target=target, auto_target_exit=auto_target_exit
+        ),
+    )
+    # Open-position adaptive actions: trail SL / structure abort flatten
+    if has_open_position and isinstance(live_signal, dict):
+        open_pos = live_signal.get("open_position") if isinstance(live_signal.get("open_position"), dict) else {}
+        chain = live_signal.get("bubble_chain") if isinstance(live_signal.get("bubble_chain"), dict) else {}
+        action = str(chain.get("action") or "")
+        abort = auto_live_entry.maybe_exit_open(
+            live_signal, has_open_position=True
+        )
+        # Prefer CPR trail advice, else bubble chain trail — ratchet only, never loosen
+        trail = float(abort.get("trail_sl") or 0) if isinstance(abort, dict) else 0.0
+        if trail <= 0 and chain:
+            trail = float(chain.get("trail_sl") or 0)
+        if trail > 0 and open_pos.get("id") is not None:
+            try:
+                pid = int(open_pos.get("id"))
+                risk = _POSITION_RISK.get(pid) or {}
+                cur_sl = float(risk.get("sl") or open_pos.get("sl") or 0)
+                # Only ratchet SL up for long premium; never overwrite a tighter manual SL down
+                if trail > cur_sl:
+                    _set_auto_cockpit_risk(
+                        pid,
+                        sl=trail,
+                        target=float(risk.get("target") or open_pos.get("target") or 0) or None,
+                        auto_target_exit=True,
+                    )
+                    out = dict(out or {})
+                    out["trail_updated"] = trail
+            except Exception:
+                pass
+        if abort.get("abort"):
+            out = dict(out or {})
+            out["exit_advice"] = abort.get("reason") or action or "reclaim_abort"
+            out["exit_advice_detail"] = abort.get("detail") or (
+                chain.get("reason") if chain else "spot_reclaim_locked_magnet"
+            )
+            # Only bubble reclaim / STALL / STRUCTURE may flatten — never CPR magnet_fail
+            reason_u = str(abort.get("reason") or "").upper()
+            cpr_blocked = reason_u.startswith("MAGNET_FAIL") or "FVG" in reason_u or reason_u.startswith("CPR")
+            if (
+                abort.get("should_flatten")
+                and open_pos.get("id") is not None
+                and not cpr_blocked
+            ):
+                try:
+                    pid = int(open_pos["id"])
+                    with get_db() as conn:
+                        row = conn.execute(
+                            "SELECT * FROM option_positions WHERE id = ? AND status = 'OPEN'",
+                            (pid,),
+                        ).fetchone()
+                    if row:
+                        pos_row = dict(row)
+                        exit_ltp = float(
+                            abort.get("current_ltp")
+                            or open_pos.get("current_ltp")
+                            or pos_row.get("current_ltp")
+                            or pos_row.get("entry_ltp")
+                            or 0
+                        )
+                        entry = float(pos_row.get("entry_ltp") or 0)
+                        qty = int(pos_row.get("lot_size") or 0)
+                        if qty <= 0:
+                            qty = max(1, int(pos_row.get("num_lots") or 1)) * int(
+                                auto_live_entry.default_lot_units(str(pos_row.get("symbol") or symbol))
+                            )
+                        pnl = (exit_ltp - entry) * qty
+                        outcome = str(abort.get("reason") or "STRUCTURE_ABORT").upper()
+                        msg = (
+                            f"Structure abort {outcome} {pos_row.get('symbol')} "
+                            f"{pos_row.get('option_type')} {pos_row.get('strike')} "
+                            f"@ ₹{exit_ltp:.2f} PnL ₹{pnl:.0f}"
+                        )
+                        fired = _dispatch_managed_exit(pos_row, exit_ltp, pnl, outcome, msg)
+                        out["structure_flatten"] = bool(fired)
+                        out["structure_flatten_outcome"] = outcome
+                        if fired:
+                            try:
+                                from gann.signal_orchestrator import clear_bubble_session
+
+                                clear_bubble_session(symbol)
+                            except Exception:
+                                pass
+                except Exception as e:
+                    logger.warning(f"Structure abort flatten failed for {symbol}: {e}")
+                    out["structure_flatten"] = False
+                    out["structure_flatten_error"] = str(e)
+    if out.get("ok") and out.get("reason") in ("filled", "filled_risk_failed"):
+        try:
+            from gann.signal_orchestrator import mark_bubble_filled
+            mark_bubble_filled(symbol)
+            if isinstance(live_signal, dict):
+                sq = live_signal.get("square_scalp") if isinstance(live_signal.get("square_scalp"), dict) else {}
+                if sq:
+                    sq = dict(sq)
+                    sq["bubble_filled"] = True
+                    live_signal["square_scalp"] = sq
+                mb = live_signal.get("move_bubble") if isinstance(live_signal.get("move_bubble"), dict) else {}
+                if mb:
+                    mb = dict(mb)
+                    mb["status"] = "FILLED"
+                    mb["active"] = False
+                    live_signal["move_bubble"] = mb
+                ck = live_signal.get("cockpit") if isinstance(live_signal.get("cockpit"), dict) else {}
+                if ck and isinstance(ck.get("bubble"), dict):
+                    ck["bubble"] = dict(ck["bubble"])
+                    ck["bubble"]["status"] = "FILLED"
+                    ck["bubble"]["active"] = False
+        except Exception:
+            pass
+    if funds and "funds" not in out:
+        out["funds"] = funds
+    if out.get("attempted") or out.get("reason") == "insufficient_funds":
+        logger.info(
+            f"AUTO_ENTRY {symbol} mode={'live' if is_live else 'paper'}: "
+            f"{out.get('reason')} ok={out.get('ok')} {out.get('intent')}"
+        )
+    return out
+
 @app.post("/api/live/place-order")
 def place_live_order(req: LiveOrderReq):
     """
@@ -5210,7 +7716,7 @@ def place_live_order(req: LiveOrderReq):
     if dhan_order_client is None:
         raise HTTPException(status_code=503, detail="Live trading not available")
     _refresh_kill_switch_state_for_today()
-    if _KILL_SWITCH_ACTIVE:
+    if _KILL_SWITCH_ENABLED and _KILL_SWITCH_ACTIVE:
         raise HTTPException(status_code=403, detail=_kill_switch_http_detail())
 
     # Safety: max quantity cap (10 lots of NIFTY = 750)
@@ -5294,45 +7800,104 @@ def place_live_order(req: LiveOrderReq):
         if final_status in ("TRADED", "REJECTED", "CANCELLED"):
             break  # Definitive status — stop polling
 
-    if final_status in ("PENDING", "TRANSIT") and requested_order_type == "LIMIT":
-        cancel_resp = dhan_order_client.cancel_order(order_id)
-        if cancel_resp.get("success"):
-            final_status = "CANCELLED"
-            poll_message = "Limit order did not fill immediately and was cancelled to avoid slippage"
-        else:
-            poll_message = cancel_resp.get("error", "Limit order did not fill immediately")
+    # Do NOT auto-cancel LIMIT here. Cancelling after ~1s lied to the UI
+    # (toast CANCELLED) while Dhan could still fill / leave a live working order.
+    # PENDING/TRANSIT → frontend keeps polling real broker status.
 
     # ── Step 3: Handle final status ──
     ist = IST
     now_ist = datetime.now(ist).strftime('%Y-%m-%d %H:%M:%S')
     position_id = None
+    merged_into_existing = False
 
     if final_status == "TRADED" and req.transaction_type.upper() == "BUY":
-        # Order filled — insert position with ACTUAL fill price
+        # Order filled — insert position with ACTUAL fill price.
+        # Never stamp entry_ltp=0 for MARKET (breaks P&L / SL); hand off to FE poll.
         fill_price = avg_price if avg_price > 0 else requested_price
-        lot_size_per_lot = _resolve_order_lot_size(req.symbol, req.security_id, req.lot_size_per_lot)
-        num_lots = max(1, req.quantity // lot_size_per_lot) if lot_size_per_lot > 0 else 1
+        if fill_price <= 0:
+            logger.warning(
+                f"LIVE TRADED but avg_traded_price=0 for order {order_id} — keeping PENDING for confirm-fill"
+            )
+            final_status = "PENDING"
+        else:
+            lot_size_per_lot = _resolve_order_lot_size(req.symbol, req.security_id, req.lot_size_per_lot)
+            fill_qty = int(traded_qty or req.quantity or 0)
+            num_lots = max(1, fill_qty // lot_size_per_lot) if lot_size_per_lot > 0 else 1
 
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute("""
-            INSERT INTO option_positions (symbol, option_type, strike, security_id, entry_ltp, entry_time, current_ltp, lot_size, num_lots, status, trade_mode)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'live')
-        """, (req.symbol.upper(), req.option_type.upper(), req.strike, int(req.security_id),
-              round(fill_price, 2), now_ist, round(fill_price, 2), traded_qty or req.quantity, num_lots))
-        position_id = cursor.lastrowid
-        conn.commit()
-        conn.close()
+            conn = sqlite3.connect(DB_PATH)
+            cursor = conn.cursor()
+            existing_id = _existing_open_live_position(
+                cursor,
+                symbol=req.symbol,
+                option_type=req.option_type,
+                strike=req.strike,
+                security_id=int(req.security_id),
+            )
+            if existing_id:
+                cursor.execute(
+                    "SELECT entry_ltp, lot_size, num_lots FROM option_positions WHERE id = ?",
+                    (existing_id,),
+                )
+                prev = cursor.fetchone()
+                prev_entry = float(prev[0] or 0) if prev else 0.0
+                prev_qty = int(prev[1] or 0) if prev else 0
+                prev_lots = int(prev[2] or 1) if prev else 1
+                # Idempotent: same size already booked near this fill → do not double
+                if (
+                    prev_qty > 0
+                    and fill_qty > 0
+                    and prev_qty == fill_qty
+                    and abs(prev_entry - fill_price) <= max(0.5, fill_price * 0.02)
+                ):
+                    conn.commit()
+                    conn.close()
+                    position_id = existing_id
+                    merged_into_existing = False
+                    logger.info(
+                        f"✅ LIVE TRADED duplicate skipped: {req.option_type} {req.strike} "
+                        f"already qty={prev_qty} @ ₹{prev_entry} PosID {existing_id}"
+                    )
+                else:
+                    new_qty = prev_qty + fill_qty
+                    if new_qty > 0 and prev_qty > 0 and fill_price > 0:
+                        new_avg = round(((prev_entry * prev_qty) + (fill_price * fill_qty)) / new_qty, 2)
+                    else:
+                        new_avg = round(fill_price, 2) if fill_price > 0 else prev_entry
+                    new_lots = prev_lots + num_lots
+                    cursor.execute(
+                        """
+                        UPDATE option_positions
+                        SET entry_ltp = ?, lot_size = ?, num_lots = ?, current_ltp = ?, pnl = 0
+                        WHERE id = ? AND status = 'OPEN'
+                        """,
+                        (new_avg, new_qty, new_lots, round(fill_price, 2), existing_id),
+                    )
+                    conn.commit()
+                    conn.close()
+                    position_id = existing_id
+                    merged_into_existing = True
+                    logger.info(
+                        f"✅ LIVE TRADED add-to-open: {req.option_type} {req.strike} "
+                        f"+{fill_qty} @ ₹{fill_price} → PosID {existing_id} qty={new_qty} avg=₹{new_avg}"
+                    )
+            else:
+                cursor.execute("""
+                    INSERT INTO option_positions (symbol, option_type, strike, security_id, entry_ltp, entry_time, current_ltp, lot_size, num_lots, status, trade_mode)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'live')
+                """, (req.symbol.upper(), req.option_type.upper(), req.strike, int(req.security_id),
+                      round(fill_price, 2), now_ist, round(fill_price, 2), fill_qty or req.quantity, num_lots))
+                position_id = cursor.lastrowid
+                conn.commit()
+                conn.close()
+                logger.info(f"✅ LIVE TRADED: {req.option_type} {req.strike} @ ₹{fill_price} x{fill_qty} | PosID: {position_id}")
 
-        logger.info(f"✅ LIVE TRADED: {req.option_type} {req.strike} @ ₹{fill_price} x{traded_qty} | PosID: {position_id}")
+                # Subscribe security_id for live WS ticks
+                _register_entry_contract(req.security_id, req.symbol, req.strike, req.option_type, fill_price)
 
-        # Subscribe security_id for live WS ticks
-        _register_entry_contract(req.security_id, req.symbol, req.strike, req.option_type, fill_price)
-
-        # Telegram notification
-        if _event_loop:
-            msg = f"🟢 <b>LIVE TRADED</b>\n{req.option_type} {req.strike} x{num_lots}\nFill: ₹{fill_price} | Qty: {traded_qty}\nOrder: {order_id}"
-            asyncio.run_coroutine_threadsafe(_send_telegram(msg), _event_loop)
+                # Telegram notification
+                if _event_loop:
+                    msg = f"🟢 <b>LIVE TRADED</b>\n{req.option_type} {req.strike} x{num_lots}\nFill: ₹{fill_price} | Qty: {fill_qty}\nOrder: {order_id}"
+                    asyncio.run_coroutine_threadsafe(_send_telegram(msg), _event_loop)
 
     elif final_status == "TRADED" and req.transaction_type.upper() == "SELL":
         # SELL order filled — handled by /api/live/exit-order, but log anyway
@@ -5348,8 +7913,11 @@ def place_live_order(req: LiveOrderReq):
             msg = f"❌ <b>LIVE REJECTED</b>\n{req.option_type} {req.strike}\nReason: {poll_message}"
             asyncio.run_coroutine_threadsafe(_send_telegram(msg), _event_loop)
 
-    elif final_status == "PENDING":
-        logger.info(f"⏳ LIVE PENDING: {req.option_type} {req.strike} | Still pending after quick poll. Order: {order_id}")
+    elif final_status in ("PENDING", "TRANSIT"):
+        logger.info(
+            f"⏳ LIVE {final_status}: {req.option_type} {req.strike} | "
+            f"Order {order_id} still working — frontend will poll (no auto-cancel)"
+        )
 
     _record_live_trade_journal(
         order_id=order_id,
@@ -5379,8 +7947,15 @@ def place_live_order(req: LiveOrderReq):
         "avg_traded_price": avg_price,
         "traded_qty": traded_qty,
         "position_id": position_id,
+        "merged_into_existing": merged_into_existing,
         "message": poll_message or f"Order {final_status}",
         "transaction_type": req.transaction_type,
+        "order_type": requested_order_type,
+        "requested_price": requested_price,
+        "symbol": req.symbol,
+        "option_type": req.option_type,
+        "strike": req.strike,
+        "quantity": req.quantity,
     }
 
 
@@ -5491,10 +8066,20 @@ def _execute_live_exit_order_locked(
     per_lot = total_lot_size / total_num_lots if total_num_lots > 0 else total_lot_size
     entry_ltp = pos["entry_ltp"]
 
-    # Determine sell quantity
+    # Determine sell quantity — open qty only (never 2×); cap to broker when known
     exit_lots = req.exit_qty if req.exit_qty > 0 else total_num_lots
     is_full_exit = exit_lots >= total_num_lots
-    sell_qty = total_lot_size if is_full_exit else int(per_lot * exit_lots)
+    sell_qty = _resolve_exit_sell_qty(
+        lot_size=int(total_lot_size or 0),
+        num_lots=int(total_num_lots or 1),
+        symbol=str(req.symbol or pos.get("symbol") or "NIFTY"),
+        security_id=str(req.security_id or pos.get("security_id") or ""),
+        exit_lots=int(exit_lots or 0),
+    )
+    if sell_qty <= 0:
+        raise HTTPException(status_code=400, detail="No open quantity to exit")
+    # Keep per_lot consistent for partial bookkeeping below
+    per_lot = sell_qty / exit_lots if exit_lots > 0 else sell_qty
 
     exch_seg = req.exchange_segment if req.exchange_segment else ("BSE_FNO" if req.symbol.upper() == "SENSEX" else "NSE_FNO")
     requested_order_type = str(req.order_type or "MARKET").upper()
@@ -5557,15 +8142,8 @@ def _execute_live_exit_order_locked(
         if final_status in ("TRADED", "REJECTED", "CANCELLED"):
             break
 
-    if final_status in ("PENDING", "TRANSIT") and requested_order_type == "LIMIT":
-        cancel_resp = dhan_order_client.cancel_order(order_id)
-        if cancel_resp.get("success"):
-            final_status = "CANCELLED"
-            if not isinstance(status_resp, dict):
-                status_resp = {}
-            status_resp["message"] = "Limit exit did not fill immediately and was cancelled to avoid slippage"
-        elif isinstance(status_resp, dict):
-            status_resp["message"] = cancel_resp.get("error", status_resp.get("message", ""))
+    # Do NOT auto-cancel LIMIT exits after a short poll — same CANCELLED-vs-fill race as entries.
+    # PENDING/TRANSIT is returned so the frontend can keep polling Dhan.
 
     if final_status != "TRADED":
         _record_live_trade_journal(
@@ -5585,15 +8163,18 @@ def _execute_live_exit_order_locked(
             order_status=final_status,
             avg_traded_price=avg_price,
             traded_qty=status_resp.get("traded_qty", 0) if isinstance(status_resp, dict) else 0,
-            message=journal_message or (status_resp.get("message", "") if isinstance(status_resp, dict) else ""),
+            message=journal_message or (status_resp.get("message", "") if isinstance(status_resp, dict) else "") or f"SELL {final_status}",
             raw=status_resp.get("raw") if isinstance(status_resp, dict) else None,
         )
         return {
             "success": False,
             "order_id": order_id,
             "order_status": final_status,
-            "message": journal_message or (status_resp.get("message", "") if isinstance(status_resp, dict) else ""),
+            "message": journal_message
+            or (status_resp.get("message", "") if isinstance(status_resp, dict) else "")
+            or f"SELL still {final_status} — polling",
             "error": f"SELL order {final_status}" + (f": {status_resp.get('message', '')}" if final_status == "REJECTED" else ""),
+            "order_type": requested_order_type,
         }
 
     # ── Step 3: SELL traded — close paper position with actual fill price ──
@@ -5614,6 +8195,13 @@ def _execute_live_exit_order_locked(
         conn.close()
         _POSITION_RISK.pop(req.position_id, None)
         _save_position_risk_state()
+        if not str(resolved_request_tag or "").startswith("auto_"):
+            _link_intelligence_trade_outcome(
+                {**pos, "id": req.position_id},
+                exit_price,
+                "LIVE_EXIT",
+                pnl,
+            )
         logger.info(f"✅ LIVE EXIT TRADED: {req.option_type} {req.strike} | Entry: {entry_ltp} → Exit: {exit_price} | P&L: ₹{pnl:.2f}")
 
         if _event_loop:
@@ -5737,9 +8325,155 @@ def sync_live_with_dhan():
     return result
 
 
+@app.post("/api/live/sync-trades")
+def sync_live_trades():
+    """Force ingest Dhan trade book → trade_fills / trade_rounds."""
+    if dhan_order_client is None:
+        raise HTTPException(status_code=503, detail="Live trading not available")
+    out = _reconcile_trade_ledger(force=True)
+    if not out.get("success"):
+        raise HTTPException(status_code=502, detail=out.get("error") or "Trade sync failed")
+    return out
+
+
+class ResetAnalyticsReq(BaseModel):
+    confirm: str
+    keep_live_journal: bool = True
+    force: bool = False
+    scope: str = "paper"
+
+
+@app.post("/api/admin/reset-analytics")
+def admin_reset_analytics(req: ResetAnalyticsReq):
+    """Backup DB then purge paper positions + journals (paper scope by default)."""
+    from gann.trade_analytics import reset_analytics
+
+    try:
+        out = reset_analytics(
+            confirm=req.confirm,
+            keep_live_journal=bool(req.keep_live_journal),
+            force=bool(req.force),
+            scope=str(req.scope or "paper"),
+            db_path=DB_PATH,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    # Reload in-memory risk after trim
+    try:
+        _load_position_risk_state()
+    except Exception:
+        pass
+    return out
+
+
+@app.get("/api/trader-journal")
+def get_trader_journal(mode: Optional[str] = Query(None)):
+    """Unified Trader Journal: paper (local @ 10k) or live (Dhan)."""
+    trade_mode = _requested_trade_mode(mode)
+    if trade_mode == "live":
+        if dhan_order_client is None:
+            raise HTTPException(status_code=503, detail="Live trading not available")
+        _LIVE_POSITIONS_CACHE["ts"] = 0.0
+        payload = _build_live_trader_journal(force=True)
+        if not payload.get("success"):
+            raise HTTPException(status_code=502, detail=payload.get("error") or "Journal unavailable")
+        payload["mode"] = "live"
+        return payload
+    payload = _build_paper_trader_journal()
+    return payload
+
+
+@app.get("/api/analytics/trades")
+def analytics_trades(
+    symbol: Optional[str] = Query(None),
+    option_type: Optional[str] = Query(None),
+    outcome: Optional[str] = Query(None),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    engine: Optional[str] = Query(None),
+    source: Optional[str] = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    from gann.trade_analytics import list_rounds
+
+    rows = list_rounds(
+        symbol=symbol,
+        option_type=option_type,
+        outcome=outcome,
+        date_from=date_from,
+        date_to=date_to,
+        engine=engine,
+        source=source,
+        limit=limit,
+        offset=offset,
+        db_path=DB_PATH,
+    )
+    return {"trades": rows, "count": len(rows), "source": source or "trade_rounds"}
+
+
+@app.get("/api/analytics/summary")
+def analytics_summary(
+    symbol: Optional[str] = Query(None),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    source: Optional[str] = Query(None),
+):
+    from gann.trade_analytics import summary_from_rounds
+
+    return summary_from_rounds(
+        symbol=symbol,
+        date_from=date_from,
+        date_to=date_to,
+        source=source,
+        db_path=DB_PATH,
+    )
+
+
+@app.get("/api/analytics/fills")
+def analytics_fills(
+    symbol: Optional[str] = Query(None),
+    source: Optional[str] = Query(None),
+    limit: int = Query(200, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+):
+    from gann.trade_analytics import list_fills
+
+    rows = list_fills(
+        symbol=symbol, source=source, limit=limit, offset=offset, db_path=DB_PATH
+    )
+    return {"fills": rows, "count": len(rows), "source": source or "trade_fills"}
+
+
+@app.get("/api/analytics/export.csv")
+def analytics_export_csv(
+    symbol: Optional[str] = Query(None),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    source: Optional[str] = Query(None),
+):
+    from fastapi.responses import PlainTextResponse
+    from gann.trade_analytics import export_rounds_csv
+
+    csv_text = export_rounds_csv(
+        symbol=symbol,
+        date_from=date_from,
+        date_to=date_to,
+        source=source,
+        db_path=DB_PATH,
+    )
+    return PlainTextResponse(
+        csv_text,
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=trade_rounds.csv"},
+    )
+
+
 @app.get("/api/live/journal")
 def get_live_trader_journal():
-    """Dhan-sourced Trader's Diary: realized/unrealized P&L, closed/open, past trades, orders."""
+    """Dhan-sourced Trader's Diary (legacy alias → trader-journal?mode=live)."""
     if dhan_order_client is None:
         raise HTTPException(status_code=503, detail="Live trading not available")
     _LIVE_POSITIONS_CACHE["ts"] = 0.0

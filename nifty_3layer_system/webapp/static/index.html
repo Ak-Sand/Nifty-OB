@@ -4,7 +4,7 @@
  <meta charset="UTF-8" />
  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
  <title>NIFTY Scalping Engine</title>
-<link rel="stylesheet" href="/static/styles.css?v=91" />
+<link rel="stylesheet" href="/static/styles.css?v=149" />
  <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -108,15 +108,10 @@
  <!-- -- Top Header Bar -- -->
  <header class="app-header">
  <div class="ah-left">
- <div class="header-trade-tabs" id="headerTradeTabs">
- <button class="te-tab active" id="te-scalpx" onclick="switchTradeTab('scalpx')" aria-pressed="true">
- <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="13" height="13"><polygon points="13,2 3,14 12,14 11,22 21,10 12,10"/></svg>
- ScalpX
- </button>
- <button class="te-tab" id="te-mmm" onclick="switchTradeTab('mmm')" aria-pressed="false">
- <svg viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg" width="14" height="14" aria-hidden="true"><polygon points="4,8 4,30 8,30 8,17 12,24 16,17 16,30 20,30 20,17 24,24 28,17 28,30 32,30 32,8 27,8 22,19 18,11 14,19 9,8" fill="currentColor"/></svg>
- MMM
- </button>
+ <div class="header-trade-tabs visible trade-sym-tabs" role="tablist" aria-label="Index symbol">
+ <button class="trade-sym-btn active" data-symbol="NIFTY" aria-pressed="true">NIFTY</button>
+ <button class="trade-sym-btn" data-symbol="SENSEX" aria-pressed="false">SENSEX</button>
+ <button class="trade-sym-btn" data-symbol="BANKNIFTY" aria-pressed="false">BANKNIFTY</button>
  </div>
  <div class="segmented tf-seg">
  <button class="tf-btn" data-tf="1">1m</button>
@@ -124,6 +119,10 @@
  <button class="tf-btn" data-tf="15">15m</button>
  </div>
  <span id="statusText" class="ah-status">🔴 Initializing...</span>
+ <span class="engine-select-wrap" title="CPR-only pilot">
+ <span class="engine-select-lbl">Engine</span>
+ <span id="setupEngineBadge" class="engine-select engine-locked-badge" aria-label="Setup engine">CPR</span>
+ </span>
  </div>
  <div class="ah-center">
  <div class="expiry-banner" id="expiryBanner" style="display:none;">
@@ -165,268 +164,48 @@
  ═══════════════════════════════════════════ -->
  <div class="app-page active" id="page-trade">
 
- <div class="trade-symbol-bar">
- <div class="trade-sym-tabs">
- <button class="trade-sym-btn active" data-symbol="NIFTY" aria-pressed="true">NIFTY</button>
- <button class="trade-sym-btn" data-symbol="SENSEX" aria-pressed="false">SENSEX</button>
- <button class="trade-sym-btn" data-symbol="BANKNIFTY" aria-pressed="false">BANKNIFTY</button>
- </div>
- <div id="mmmTradeStatusBar" class="mmm-trade-status-bar" style="display:none;">
- <div id="mmmObStrip" class="mmm-ob-strip mmm-ob-strip--top" aria-live="polite">
- <div class="mmm-ob-strip-empty">Loading trade suggestion…</div>
+ <div class="trade-symbol-bar trade-symbol-bar--strip-only">
+ <div id="mmmTradeStatusBar" class="mmm-trade-status-bar">
+ <div id="tradeSetupPanel" class="trade-setup-panel mmm-ob-strip mmm-ob-strip--top signal-strip" aria-live="polite">
+ <div class="mmm-ob-strip-empty">Loading signal…</div>
  </div>
  </div>
  </div>
 
- <!-- ScalpX Tab (existing content — untouched) -->
- <div class="trade-tab-pane active" id="scalpx-tab">
+ <!-- MMM CPR Workspace -->
+ <div class="trade-tab-pane active" id="mmm-tab">
 
- <!-- Levels Bar — compact 2-row control strip -->
- <section class="levels-bar" id="levelsBar">
+ <!-- Main Row: Index (left) + Chart Seed / Tools + Sq9 (right) -->
+ <div class="mmm-main-row">
 
- <!-- Row A: Core trading levels -->
- <div class="lb-row-a">
- <span id="direction" class="lb-dir-badge">--</span>
- <div class="lb-sep"></div>
- <div class="lb-cval lb-cval-entry" id="lvEntry">
- <span class="lb-clabel">Entry</span>
- <span class="lb-cnum" id="entry">--</span>
- </div>
- <div class="lb-cval lb-cval-target" id="lvTarget">
- <span class="lb-clabel">Target</span>
- <span class="lb-cnum" id="target">--</span>
- </div>
- <div class="lb-cval lb-cval-sl" id="lvSL">
- <span class="lb-clabel">SL</span>
- <span class="lb-cnum" id="stoploss">--</span>
- </div>
- <div class="lb-cval lb-cval-rr">
- <span class="lb-clabel">R:R</span>
- <span class="lb-cnum" id="rr">--</span>
- </div>
- <div class="lb-cval lb-cval-zone">
- <span class="lb-clabel">Zone</span>
- <span class="lb-cnum" id="zone">--</span>
- </div>
- <div class="lb-sep"></div>
- <span class="lb-note" id="note">--</span>
- <button id="refreshBtn" class="lb-gen-btn">Generate</button>
+ <div class="mmm-chart-col">
+ <div id="mmmIndexChart" class="mmm-index-chart"></div>
  </div>
 
- <!-- Row B: Stats strip -->
- <div class="lb-row-b">
- <div class="lb-stat">
- <span class="lb-stat-lbl">Signal</span>
- <div class="lb-stat-track"><div class="lb-meter-fill" id="signalStrFill" style="width:0%"></div></div>
- <span class="lb-stat-val" id="signalStrVal">--</span>
- </div>
- <div class="lb-stat-vsep"></div>
- <div class="lb-stat" title="Put-Call Ratio: >1 = Bullish, <1 = Bearish">
- <span class="lb-stat-lbl">PCR</span>
- <span class="lb-stat-val" id="optPCR">--</span>
- </div>
- <div class="lb-stat" title="Call OI = Resistance overhead">
- <span class="lb-stat-lbl">CE OI ▼</span>
- <span class="lb-stat-val" id="optCeOI">--</span>
- </div>
- <div class="lb-stat" title="Put OI = Support below">
- <span class="lb-stat-lbl">PE OI ▲</span>
- <span class="lb-stat-val" id="optPeOI">--</span>
- </div>
- <div class="lb-stat" title="IV Skew (PE IV - CE IV)">
- <span class="lb-stat-lbl">IV Skew</span>
- <span class="lb-stat-val" id="optIVSkew">--</span>
- </div>
- <div class="lb-stat" title="Volume+OI flow bias">
- <span class="lb-stat-lbl">Flow</span>
- <span class="lb-stat-val" id="optFlow">--</span>
- </div>
- <div class="lb-stat" title="Pattern boost from TA-Lib">
- <span class="lb-stat-lbl">Pattern</span>
- <span class="lb-stat-val" id="patBoostInline">--</span>
- </div>
- <div class="lb-stat-vsep"></div>
- <div class="lb-stat lb-intel-trend">
- <span class="lb-stat-lbl">Trend</span>
- <span class="lb-stat-val" id="intelTrend">--</span>
- </div>
- <div class="lb-stat lb-intel-vol">
- <span class="lb-stat-lbl">Vol</span>
- <span class="lb-stat-val" id="intelVol">--</span>
- </div>
- <div class="lb-stat lb-intel-zone">
- <span class="lb-stat-lbl">VP Zone</span>
- <span class="lb-stat-val" id="intelZone">--</span>
- </div>
- </div>
-
- </section>
-
- <!-- Chart + Trade Panel -->
- <div class="trade-layout">
-
- <!-- Chart Pane -->
- <div class="chart-pane">
- <div id="chart" class="chart"></div>
- <div class="legend">
- <div><span class="dot long"></span> CALL</div>
- <div><span class="dot short"></span> PUT</div>
- <div><span class="dot entry"></span> ENTRY</div>
- <div><span class="dot target"></span> TARGET</div>
- <div><span class="dot sl"></span> STOPLOSS</div>
- <span class="legend-sep">|</span>
- <label class="ind-toggle"><input type="checkbox" id="togEma" checked /><span class="dot ema-dot"></span> EMA</label>
- <label class="ind-toggle"><input type="checkbox" id="togCpr" checked /><span class="dot cpr-dot"></span> CPR</label>
- <label class="ind-toggle"><input type="checkbox" id="togSR" checked /><span class="dot sr-dot"></span> S/R</label>
- <label class="ind-toggle"><input type="checkbox" id="togPrevDay" checked /><span class="dot prev-dot"></span> Prev Day</label>
- <label class="ind-toggle"><input type="checkbox" id="togVwap" checked /><span class="dot vwap-dot"></span> VWAP</label>
- <label class="ind-toggle"><input type="checkbox" id="togSession" checked /><span class="dot sess-dot"></span> Session</label>
- <label class="ind-toggle"><input type="checkbox" id="togPatterns" checked /><span class="dot pat-dot"></span> Patterns</label>
- <label class="ind-toggle"><input type="checkbox" id="togPosition" checked /><span class="dot pos-dot"></span> Position</label>
- <span class="legend-sep">|</span>
- <button class="ind-master-toggle" id="indMasterToggle" title="Show or hide all indicators">Hide Indicators</button>
- </div>
- </div>
-
- <!-- Trade Panel (right sidebar) — Option Chain only -->
- <aside class="trade-panel">
- <section class="options-card">
- <div class="oc-header">
- <h2>Option Chain</h2>
- <span class="oc-spot-badge" id="ocSpotPrice">Spot: --</span>
- <button id="ocRefreshBtn" class="small-btn">Refresh</button>
- </div>
- <div class="oc-controls-row">
- <div class="oc-expiry-row">
- <span class="label">Expiry:</span>
- <select id="ocExpirySelect"><option>Loading...</option></select>
- </div>
- <div class="oc-qty-row">
- <span class="label">Lots:</span>
- <button class="qty-btn" id="qtyMinus">-</button>
- <input type="number" id="qtyInput" value="1" min="1" max="100" class="qty-input" />
- <button class="qty-btn" id="qtyPlus">+</button>
- </div>
- </div>
- <div class="oc-table-wrap">
- <table class="oc-table" id="ocTable">
- <thead>
- <tr>
- <th class="oc-ce-head">OI</th>
- <th class="oc-ce-head">LTP</th>
- <th class="oc-ce-head">CE</th>
- <th class="oc-strike-head">STRIKE</th>
- <th class="oc-pe-head">PE</th>
- <th class="oc-pe-head">LTP</th>
- <th class="oc-pe-head">OI</th>
- </tr>
- </thead>
- <tbody id="ocTableBody">
- <tr><td colspan="7" class="oc-empty">Click Refresh to load</td></tr>
- </tbody>
- </table>
- </div>
- <div class="positions-panel">
- <div class="positions-header">
- <h3>Active Positions</h3>
- <span class="positions-badge" id="posCount">0</span>
- </div>
- <div id="positionsList" class="positions-list">
- <div class="positions-empty">No active positions</div>
- </div>
- <div class="positions-total" id="totalPnlRow" style="display:none;">
- <span>Total P&amp;L</span>
- <span class="positions-total-val" id="totalPosPnl">0.00</span>
- </div>
- </div>
- <!-- -- Live Order Book -- -->
- <div class="order-book-panel" id="orderBookPanel" style="display:none;">
- <div class="ob-header">
- <h3> Order Book</h3>
- <button class="small-btn" onclick="fetchLiveOrderBook()">Sync</button>
- </div>
- <div class="ob-table-wrap">
- <table class="ob-table">
- <thead>
- <tr><th>Time</th><th>Side</th><th>Price</th><th>Status</th><th>ID</th></tr>
- </thead>
- <tbody id="liveOrderBookBody">
- <tr><td colspan="5" style="text-align:center;opacity:.5">No orders yet</td></tr>
- </tbody>
- </table>
- </div>
- </div>
- </section>
- </aside>
- </div><!-- /trade-layout -->
- </div><!-- /scalpx-tab -->
-
- <!-- MMM Tab — Gann Workspace -->
- <div class="trade-tab-pane" id="mmm-tab">
-
- <!-- Control Bar -->
- <div class="mmm-control-bar">
- <div class="mmm-spot-ctrl">
- <span class="mmm-ctrl-lbl">Gann Seed</span>
+ <div class="mmm-gann-col">
+ <div class="mmm-gann-seed-bar">
+ <div class="mmm-spot-ctrl mmm-spot-ctrl--seed">
+ <span class="mmm-ctrl-lbl">Chart Seed</span>
  <select id="mmmSpotSource" onchange="mmmOnSpotSourceChange()">
  <option value="idx5min" selected>Index 1st 5m Close</option>
  <option value="ce5min">CE Premium 1st 5m Close</option>
  <option value="pe5min">PE Premium 1st 5m Close</option>
  <option value="manual">Manual Seed</option>
  </select>
+ <select id="mmmResetLines" class="mmm-reset-select" aria-label="Reset lines" title="Reset chart lines" onchange="mmmOnResetLinesChange(this)">
+ <option value="" selected>Reset</option>
+ <option value="index">Reset Index Lines</option>
+ <option value="premium">Reset Premium Lines</option>
+ </select>
  <input id="mmmManualSeedInput" class="mmm-manual-input" type="number" min="0" step="0.05" placeholder="Enter seed" style="display:none" onkeydown="mmmManualSeedKeydown(event)" />
  <button id="mmmManualSeedApply" class="small-btn" type="button" style="display:none" onclick="mmmApplyManualSeed()">Apply</button>
- <span class="mmm-spot-badge" id="mmmSpotDisplay">--</span>
- </div>
- <div class="mmm-interval-ctrl">
- <span class="mmm-ctrl-lbl">TF</span>
- <button class="mmm-int-btn active" data-int="5" onclick="mmmSetInterval(5)">5m</button>
- <button class="mmm-int-btn" data-int="15" onclick="mmmSetInterval(15)">15m</button>
- </div>
- <div class="mmm-lot-ctrl">
- <span class="mmm-ctrl-lbl">Lots</span>
- <div class="mmm-lot-stepper">
- <button type="button" class="qty-btn mmm-qty-btn" onclick="mmmAdjustLots(-1)">-</button>
- <input type="number" id="mmmQtyInput" class="qty-input mmm-qty-input" value="1" min="1" max="100" inputmode="numeric" />
- <button type="button" class="qty-btn mmm-qty-btn" onclick="mmmAdjustLots(1)">+</button>
+ <span class="mmm-spot-badge" id="mmmSpotDisplay" title="Selected chart-seed close">--</span>
  </div>
  </div>
- <button type="button" class="small-btn" onclick="mmmResetIndexLines()">Reset Index Lines</button>
- <button id="mmmLabelToggle" type="button" class="small-btn mmm-label-toggle" onclick="mmmToggleLineLabels()">Labels Off</button>
- <button id="mmmObToggle" type="button" class="small-btn mmm-ob-toggle is-active" onclick="mmmToggleOrderBlocks()" title="Show order block zones on index chart">OB On</button>
- <button class="small-btn" onclick="mmmRefresh()">&#8635;</button>
- </div>
-
- <!-- Main Row: Index Chart (left) + Gann Levels (right) -->
- <div class="mmm-main-row">
-
- <!-- Index Chart -->
- <div class="mmm-chart-col">
- <div id="mmmIndexChart" class="mmm-index-chart"></div>
- </div>
-
- <!-- Gann Levels Panel -->
- <div class="mmm-gann-col">
- <div class="mmm-gann-hdr">
- <span>Sq9 Levels</span>
- <span class="mmm-seed-badge" id="mmmSeedBadge">Seed: --</span>
- </div>
- <div class="mmm-be-strip">
- <div class="mmm-be-item"><span class="mmm-be-lbl">ATM</span><span class="mmm-be-val" id="mmmBeAtm">--</span></div>
- <div class="mmm-be-item"><span class="mmm-be-lbl">X</span><span class="mmm-be-val" id="mmmBeStraddle">--</span></div>
- <div class="mmm-be-item"><span class="mmm-be-lbl">Upper BE</span><span class="mmm-be-val gann-be-up" id="mmmBeUp">--</span></div>
- <div class="mmm-be-item"><span class="mmm-be-lbl">Lower BE</span><span class="mmm-be-val gann-be-dn" id="mmmBeDn">--</span></div>
- </div>
- <!-- Gann Square of 9 Visual Grid -->
- <div class="mmm-sq9-grid-wrap">
+ <div class="mmm-sq9-grid-wrap mmm-sq9-grid-wrap--full">
  <div id="mmmSq9GridEl" class="mmm-sq9-grid">
  <div class="sq9-cell sq9-empty"></div>
  </div>
- </div>
- <!-- R1–R5 / S1–S5 Summary -->
- <div id="mmmRsSummary" class="mmm-rs-summary">
- <div class="mmm-rs-row"><span class="mmm-rs-lbl res">R</span><span id="mmmRsR" class="mmm-rs-vals">--</span></div>
- <div class="mmm-rs-row"><span class="mmm-rs-lbl sup">S</span><span id="mmmRsS" class="mmm-rs-vals">--</span></div>
  </div>
  </div>
 
@@ -439,13 +218,22 @@
  <div class="mmm-opt-hdr">
  <span class="mmm-opt-title-ce">&#9632; CE Premium</span>
  <select id="mmmCeStrikeSelect" class="mmm-strike-sel" onchange="mmmSelectStrike('ce', this.value)"><option value="atm">ATM</option></select>
+ <div class="mmm-opt-lot-ctrl" title="Lots for CE BUY">
+ <span class="mmm-ctrl-lbl">Lots</span>
+ <div class="mmm-lot-stepper">
+ <button type="button" class="qty-btn mmm-qty-btn" onclick="mmmAdjustSideLots('CE', -1)">-</button>
+ <input type="number" id="mmmCeQtyInput" class="qty-input mmm-qty-input" value="1" min="1" max="100" inputmode="numeric" />
+ <button type="button" class="qty-btn mmm-qty-btn" onclick="mmmAdjustSideLots('CE', 1)">+</button>
+ </div>
+ <span class="mmm-opt-margin" id="mmmCeMargin" title="Dhan margin for CE BUY">Margin --</span>
+ </div>
  <div class="mmm-opt-tools">
  <div class="mmm-opt-actions">
  <button type="button" class="gann-buy-btn mmm-opt-trade-btn" onclick="mmmTradeOption('CE', 'buy')">BUY</button>
- <button type="button" class="gann-sell-btn mmm-opt-trade-btn" onclick="mmmTradeOption('CE', 'sell')">SELL</button>
+ <button type="button" class="gann-sell-btn mmm-opt-trade-btn mmm-close-btn" id="mmmCeCloseBtn" style="display:none" onclick="mmmClosePosition('CE')">Close Position</button>
  </div>
- <button type="button" class="small-btn" onclick="mmmResetCeLines()">Reset Lines</button>
  <span class="mmm-opt-sl-badge" id="mmmCeSlBadge" title="Click, then click a price on the CE chart to set SL">Set SL</span>
+ <span class="mmm-opt-tgt-badge" id="mmmCeTgtBadge" title="Click, then click a price on the CE chart to set Target">Set Target</span>
  <span class="mmm-opt-ltp-ce" id="mmmCeLtp">--</span>
  </div>
  </div>
@@ -456,13 +244,22 @@
  <div class="mmm-opt-hdr">
  <span class="mmm-opt-title-pe">&#9632; PE Premium</span>
  <select id="mmmPeStrikeSelect" class="mmm-strike-sel" onchange="mmmSelectStrike('pe', this.value)"><option value="atm">ATM</option></select>
+ <div class="mmm-opt-lot-ctrl" title="Lots for PE BUY">
+ <span class="mmm-ctrl-lbl">Lots</span>
+ <div class="mmm-lot-stepper">
+ <button type="button" class="qty-btn mmm-qty-btn" onclick="mmmAdjustSideLots('PE', -1)">-</button>
+ <input type="number" id="mmmPeQtyInput" class="qty-input mmm-qty-input" value="1" min="1" max="100" inputmode="numeric" />
+ <button type="button" class="qty-btn mmm-qty-btn" onclick="mmmAdjustSideLots('PE', 1)">+</button>
+ </div>
+ <span class="mmm-opt-margin" id="mmmPeMargin" title="Dhan margin for PE BUY">Margin --</span>
+ </div>
  <div class="mmm-opt-tools">
  <div class="mmm-opt-actions">
  <button type="button" class="gann-buy-btn mmm-opt-trade-btn" onclick="mmmTradeOption('PE', 'buy')">BUY</button>
- <button type="button" class="gann-sell-btn mmm-opt-trade-btn" onclick="mmmTradeOption('PE', 'sell')">SELL</button>
+ <button type="button" class="gann-sell-btn mmm-opt-trade-btn mmm-close-btn" id="mmmPeCloseBtn" style="display:none" onclick="mmmClosePosition('PE')">Close Position</button>
  </div>
- <button type="button" class="small-btn" onclick="mmmResetPeLines()">Reset Lines</button>
  <span class="mmm-opt-sl-badge" id="mmmPeSlBadge" title="Click, then click a price on the PE chart to set SL">Set SL</span>
+ <span class="mmm-opt-tgt-badge" id="mmmPeTgtBadge" title="Click, then click a price on the PE chart to set Target">Set Target</span>
  <span class="mmm-opt-ltp-pe" id="mmmPeLtp">--</span>
  </div>
  </div>
@@ -470,41 +267,6 @@
  </div>
 
  </div><!-- /mmm-option-row -->
-
- <!-- Position Book -->
- <div class="mmm-book-section">
- <div class="mmm-book-hdr">
- <div>
- <div class="mmm-book-kicker">Position Book</div>
- <div class="mmm-book-sub">Open premium legs, live MTM, and quick risk controls for the active index.</div>
- </div>
- <div class="mmm-book-side">
- <span id="mmmPosMode" class="mmm-pos-mode paper">PAPER</span>
- <span id="mmmPosCount" class="positions-badge">0</span>
- </div>
- </div>
- <div class="mmm-book-summary">
- <div class="mmm-book-stat">
- <span class="mmm-book-stat-label">Open Legs</span>
- <strong id="mmmOpenLegs" class="mmm-book-stat-value">0</strong>
- </div>
- <div class="mmm-book-stat">
- <span class="mmm-book-stat-label">Net Qty</span>
- <strong id="mmmNetQty" class="mmm-book-stat-value">0</strong>
- </div>
- <div class="mmm-book-stat">
- <span class="mmm-book-stat-label">Premium Deployed</span>
- <strong id="mmmPremiumAtRisk" class="mmm-book-stat-value">₹0.00</strong>
- </div>
- <div class="mmm-book-stat">
- <span class="mmm-book-stat-label">Live MTM</span>
- <strong id="mmmLiveMtm" class="mmm-book-stat-value profit">+₹0.00</strong>
- </div>
- </div>
- <div id="mmmPositionsList" class="mmm-positions-list">
- <div class="mmm-positions-empty">No open positions for current index</div>
- </div>
- </div>
 
  </div><!-- /mmm-tab -->
 
@@ -607,15 +369,33 @@
  <span class="tj-verified-badge" id="tjVerifiedBadge" style="display:none;">Verified · Dhan</span>
  <span class="tj-asof" id="tjAsOf"></span>
  </div>
+ <div style="display:flex;gap:8px;flex-wrap:wrap;">
+ <button id="resetPaperBtn" class="small-btn" title="Wipe paper history and restart at ₹10,000" onclick="resetPaperAnalytics()">Reset Paper</button>
+ <button id="syncTradesBtn" class="small-btn" title="Pull Dhan trade book into local ledger" onclick="syncTradeLedger()" style="display:none;">Sync Trades</button>
+ <button id="exportRoundsBtn" class="small-btn" title="Export trade_rounds CSV" onclick="exportTradeRoundsCsv()">Export CSV</button>
  <button id="refreshStats" class="small-btn">Refresh</button>
  </div>
+ </div>
+ <!-- Trader Journal (paper @ 10k virtual capital, or live Dhan) -->
+ <div id="liveJournalPanel" class="tj-panel" style="display:block;">
 
- <!-- LIVE: Dhan Trader's Diary -->
- <div id="liveJournalPanel" class="tj-panel" style="display:none;">
+ <div class="tj-funds-card" id="tjFundsCard">
+ <div class="tj-funds-main">
+ <div class="tj-funds-label">Available Funds</div>
+ <div class="tj-funds-value" id="tjFundsAvail">₹—</div>
+ <div class="tj-funds-sub" id="tjFundsSub">Dhan margin · live</div>
+ </div>
+ <div class="tj-funds-side">
+ <div class="tj-funds-mini"><span class="tj-mini-lbl">Utilized</span><span class="tj-mini-val" id="tjFundsUsed">₹—</span></div>
+ <div class="tj-funds-mini"><span class="tj-mini-lbl">SOD / Collateral</span><span class="tj-mini-val" id="tjFundsSod">₹—</span></div>
+ </div>
+ </div>
+
  <div class="tj-hero">
  <div class="tj-hero-main">
  <div class="tj-hero-label">Realized P&amp;L (today)</div>
  <div class="tj-hero-value" id="tjRealized">₹0.00</div>
+ <div class="tj-hero-pct" id="tjTodayCapitalPct">on capital —</div>
  <div class="tj-hero-sub">Closed positions · FIFO / speculation basis (Dhan)</div>
  </div>
  <div class="tj-hero-side">
@@ -638,6 +418,91 @@
  </div>
  </div>
 
+ <div class="tj-pace-strip" id="tjPaceStrip">
+ <div class="tj-pace-head">
+ <div class="tj-pace-title">Pace vs Fib Spiral</div>
+ <div class="tj-pace-sub">Your % on ₹10,000 start capital · compared to spiral average rates</div>
+ </div>
+ <div class="tj-pace-grid">
+ <div class="tj-pace-card" id="tjPaceCapitalCard">
+ <div class="tj-pace-lbl">On Capital</div>
+ <div class="tj-pace-you" id="tjPaceCapital">—</div>
+ <div class="tj-pace-spiral">Spiral <span id="tjPaceCapitalSpiral">—</span></div>
+ <div class="tj-pace-delta" id="tjPaceCapitalDelta">—</div>
+ </div>
+ <div class="tj-pace-card" id="tjPaceDailyCard">
+ <div class="tj-pace-lbl">Daily Avg</div>
+ <div class="tj-pace-you" id="tjPaceDaily">—</div>
+ <div class="tj-pace-spiral">Spiral <span id="tjPaceDailySpiral">—</span></div>
+ <div class="tj-pace-delta" id="tjPaceDailyDelta">—</div>
+ </div>
+ <div class="tj-pace-card" id="tjPaceWeeklyCard">
+ <div class="tj-pace-lbl">Weekly Avg</div>
+ <div class="tj-pace-you" id="tjPaceWeekly">—</div>
+ <div class="tj-pace-spiral">Spiral <span id="tjPaceWeeklySpiral">—</span></div>
+ <div class="tj-pace-delta" id="tjPaceWeeklyDelta">—</div>
+ </div>
+ <div class="tj-pace-card" id="tjPaceYearlyCard">
+ <div class="tj-pace-lbl">Yearly Avg</div>
+ <div class="tj-pace-you" id="tjPaceYearly">—</div>
+ <div class="tj-pace-spiral">Spiral <span id="tjPaceYearlySpiral">—</span></div>
+ <div class="tj-pace-delta" id="tjPaceYearlyDelta">—</div>
+ </div>
+ </div>
+ </div>
+
+ <div class="tj-compound" id="tjCompoundCard">
+ <div class="tj-compound-head">
+ <div>
+ <div class="tj-compound-title">Fibonacci Spiral Compounding</div>
+ <div class="tj-compound-sub">Fantasy spiral from your real capital · vs where you actually are · look ahead up to 5 years</div>
+ </div>
+ <div class="tj-compound-pace" id="tjCompoundPace">—</div>
+ </div>
+ <div class="tj-compound-grid">
+ <div class="tj-compound-col">
+ <div class="tj-compound-lbl">Start Capital</div>
+ <div class="tj-compound-val" id="tjCompStart">₹1,00,000</div>
+ </div>
+ <div class="tj-compound-col">
+ <div class="tj-compound-lbl">Real Equity (now)</div>
+ <div class="tj-compound-val" id="tjCompEquity">₹1,00,000</div>
+ </div>
+ <div class="tj-compound-col fantasy">
+ <div class="tj-compound-lbl">Spiral Target (now)</div>
+ <div class="tj-compound-val" id="tjCompFantasy">₹1,00,000</div>
+ </div>
+ <div class="tj-compound-col">
+ <div class="tj-compound-lbl">Gap vs Spiral</div>
+ <div class="tj-compound-val" id="tjCompGap">₹0</div>
+ </div>
+ </div>
+ <div class="tj-fib-meta" id="tjFibMeta">Monthly fib steps: —</div>
+ <div class="tj-compound-bars">
+ <div class="tj-bar-row">
+ <span>Real</span>
+ <div class="tj-bar-track"><div class="tj-bar-fill actual" id="tjBarActual" style="width:0%"></div></div>
+ <span id="tjBarActualLbl">0%</span>
+ </div>
+ <div class="tj-bar-row">
+ <span>Spiral</span>
+ <div class="tj-bar-track"><div class="tj-bar-fill fantasy" id="tjBarFantasy" style="width:0%"></div></div>
+ <span id="tjBarFantasyLbl">0%</span>
+ </div>
+ </div>
+ <div class="tj-proj-toolbar">
+ <span class="tj-proj-lbl">Projection horizon</span>
+ <div class="tj-proj-btns">
+ <button type="button" class="tj-proj-btn" data-years="1" onclick="tjSetProjYears(1)">1Y</button>
+ <button type="button" class="tj-proj-btn" data-years="2" onclick="tjSetProjYears(2)">2Y</button>
+ <button type="button" class="tj-proj-btn" data-years="3" onclick="tjSetProjYears(3)">3Y</button>
+ <button type="button" class="tj-proj-btn active" data-years="5" onclick="tjSetProjYears(5)">5Y</button>
+ </div>
+ </div>
+ <div class="tj-year-marks" id="tjYearMarks"></div>
+ <div id="tjProjChart" class="tj-proj-chart"></div>
+ </div>
+
  <div class="tj-metric-row">
  <div class="tj-metric"><span class="tj-m-val" id="tjClosedCount">0</span><span class="tj-m-lbl">Closed</span></div>
  <div class="tj-metric"><span class="tj-m-val" id="tjOpenCount">0</span><span class="tj-m-lbl">Open</span></div>
@@ -649,12 +514,14 @@
  </div>
 
  <div class="tj-tabs" role="tablist">
- <button type="button" class="tj-tab active" data-tj-tab="closed" onclick="tjSwitchTab('closed')">Closed Positions</button>
- <button type="button" class="tj-tab" data-tj-tab="open" onclick="tjSwitchTab('open')">Open Positions</button>
- <button type="button" class="tj-tab" data-tj-tab="fills" onclick="tjSwitchTab('fills')">Past Trades</button>
+ <button type="button" class="tj-tab active" data-tj-tab="closed" onclick="tjSwitchTab('closed')">Closed</button>
+ <button type="button" class="tj-tab" data-tj-tab="open" onclick="tjSwitchTab('open')">Open</button>
+ <button type="button" class="tj-tab" data-tj-tab="diary" onclick="tjSwitchTab('diary')">Diary</button>
+ <button type="button" class="tj-tab" data-tj-tab="book" onclick="tjSwitchTab('book')">Trade Book</button>
+ <button type="button" class="tj-tab" data-tj-tab="analytics" onclick="tjSwitchTab('analytics')">Analytics</button>
  <button type="button" class="tj-tab" data-tj-tab="orders" onclick="tjSwitchTab('orders')">Orders</button>
+ <button type="button" class="tj-tab" data-tj-tab="history" onclick="tjSwitchTab('history')">History</button>
  </div>
-
  <div class="tj-tab-panel active" id="tjPanelClosed">
  <div class="stats-trades-wrap">
  <table class="stats-trades-table tj-table">
@@ -675,13 +542,61 @@
  </table>
  </div>
  </div>
- <div class="tj-tab-panel" id="tjPanelFills">
+ <div class="tj-tab-panel" id="tjPanelDiary">
+ <div class="tj-diary">
+ <div class="tj-diary-snap">
+ <div class="tj-diary-snap-main">
+ <div class="tj-diary-snap-lbl">Snapshot for <span id="tjDiarySnapLabel">—</span></div>
+ <div class="tj-diary-snap-pnl" id="tjDiaryNet">₹0.00</div>
+ <div class="tj-diary-snap-sub">Net realised P&amp;L</div>
+ </div>
+ <div class="tj-diary-snap-side">
+ <div class="tj-diary-mini">
+ <span class="tj-mini-lbl">Most profitable (period)</span>
+ <span class="tj-mini-val" id="tjDiaryBestPeriod">—</span>
+ </div>
+ <div class="tj-diary-mini">
+ <span class="tj-mini-lbl">Most profitable (all time)</span>
+ <span class="tj-mini-val" id="tjDiaryBestAll">—</span>
+ </div>
+ </div>
+ </div>
+ <div class="tj-diary-stats" id="tjDiaryStats"></div>
+ <div class="tj-diary-cal-title">Monthly Trades P&amp;L</div>
+ <div class="tj-diary-cals" id="tjDiaryCals"></div>
+ <div class="tj-diary-insight" id="tjDiaryInsight"></div>
+ <div class="tj-diary-sum-title">Monthly Summary</div>
  <div class="stats-trades-wrap">
  <table class="stats-trades-table tj-table">
  <thead>
- <tr><th>#</th><th>Time</th><th>Symbol</th><th>Side</th><th>Type</th><th>Strike</th><th>Qty</th><th>Price</th><th>Value</th><th>Order</th></tr>
+ <tr><th>Month</th><th>Overall P&amp;L</th><th>Net P&amp;L</th><th>Total Trades</th><th>Charges</th><th>Traded Days</th><th>In-Profit Days</th></tr>
  </thead>
- <tbody id="tjFillsBody"><tr><td colspan="10" class="oc-empty">No fills yet</td></tr></tbody>
+ <tbody id="tjDiarySummary"><tr><td colspan="7" class="oc-empty">No diary data yet</td></tr></tbody>
+ </table>
+ </div>
+ </div>
+ </div>
+ <div class="tj-tab-panel" id="tjPanelBook">
+ <div class="stats-trades-wrap">
+ <table class="stats-trades-table tj-table">
+ <thead>
+ <tr><th>#</th><th>Entry</th><th>Exit</th><th>Symbol</th><th>Type</th><th>Strike</th><th>Buy ₹</th><th>Sell ₹</th><th>Qty</th><th>Invested</th><th>P&amp;L</th><th>Return %</th></tr>
+ </thead>
+ <tbody id="tjBookBody"><tr><td colspan="12" class="oc-empty">No closed trades in local book yet</td></tr></tbody>
+ </table>
+ </div>
+ </div>
+ <div class="tj-tab-panel" id="tjPanelAnalytics">
+ <div class="tj-an-perf-title" style="margin-bottom:8px;">
+ Local ledger (Dhan fills → round trips)
+ <span id="tjAnalyticsSummary" style="margin-left:10px;opacity:0.8;"></span>
+ </div>
+ <div class="stats-trades-wrap">
+ <table class="stats-trades-table tj-table">
+ <thead>
+ <tr><th>#</th><th>Entry</th><th>Exit</th><th>Symbol</th><th>Type</th><th>Strike</th><th>Qty</th><th>Buy ₹</th><th>Sell ₹</th><th>P&amp;L</th><th>Outcome</th><th>Engine</th></tr>
+ </thead>
+ <tbody id="tjAnalyticsBody"><tr><td colspan="12" class="oc-empty">No trade_rounds yet — click Sync Trades</td></tr></tbody>
  </table>
  </div>
  </div>
@@ -695,10 +610,78 @@
  </table>
  </div>
  </div>
+ <div class="tj-tab-panel" id="tjPanelHistory">
+ <div class="tj-analytics">
+ <div class="tj-an-toolbar">
+ <div class="tj-an-modes">
+ <button type="button" class="tj-an-mode active" data-an-mode="month" onclick="tjSetAnalyticsMode('month')">Month</button>
+ <button type="button" class="tj-an-mode" data-an-mode="week" onclick="tjSetAnalyticsMode('week')">Week</button>
+ <button type="button" class="tj-an-mode" data-an-mode="year" onclick="tjSetAnalyticsMode('year')">Year</button>
+ </div>
+ <div class="tj-an-fy" id="tjAnFy">FY—</div>
  </div>
 
- <!-- PAPER: existing local stats -->
- <div id="paperStatsPanel">
+ <div class="tj-month-strip" id="tjMonthStrip" aria-label="Fiscal months"></div>
+
+ <div class="tj-an-perf-title">Performance for: <span id="tjAnPeriodLabel">—</span></div>
+ <div class="tj-an-cards">
+ <div class="tj-an-card">
+ <div class="tj-an-card-lbl">Gross P&amp;L</div>
+ <div class="tj-an-card-val" id="tjAnGross">₹0.00</div>
+ </div>
+ <div class="tj-an-card">
+ <div class="tj-an-card-lbl">Net P&amp;L</div>
+ <div class="tj-an-card-val" id="tjAnNet">₹0.00</div>
+ </div>
+ <div class="tj-an-card">
+ <div class="tj-an-card-lbl">All Charges <em>(est.)</em></div>
+ <div class="tj-an-card-val muted" id="tjAnCharges">₹0.00</div>
+ </div>
+ </div>
+
+ <div class="stats-trades-wrap tj-an-table-wrap">
+ <table class="stats-trades-table tj-table tj-an-table">
+ <thead>
+ <tr>
+ <th>Category</th>
+ <th>Total Trades</th>
+ <th>P&amp;L</th>
+ <th>Win Rate</th>
+ <th>Avg Holding</th>
+ <th>Profit Factor</th>
+ </tr>
+ </thead>
+ <tbody id="tjAnBreakdown">
+ <tr><td colspan="6" class="oc-empty">No analytics yet</td></tr>
+ </tbody>
+ </table>
+ </div>
+
+ <div class="tj-an-charts-head">
+ <div class="tj-an-charts-title">Performance Charts</div>
+ <div class="tj-an-chart-toggles">
+ <button type="button" class="tj-an-chart-btn active" data-chart="cumulative" onclick="tjSetHistChart('cumulative')">Cumulative P&amp;L</button>
+ <button type="button" class="tj-an-chart-btn" data-chart="net" onclick="tjSetHistChart('net')">Net P&amp;L</button>
+ <button type="button" class="tj-an-chart-btn" data-chart="winrate" onclick="tjSetHistChart('winrate')">Win Rates</button>
+ </div>
+ </div>
+ <div id="tjHistChart" class="tj-hist-chart"></div>
+
+ <div class="tj-an-trades-title">Trades in period</div>
+ <div class="stats-trades-wrap">
+ <table class="stats-trades-table tj-table">
+ <thead>
+ <tr><th>#</th><th>Entry</th><th>Exit</th><th>Symbol</th><th>Type</th><th>Strike</th><th>Buy ₹</th><th>Sell ₹</th><th>P&amp;L</th><th>Return %</th></tr>
+ </thead>
+ <tbody id="tjHistBody"><tr><td colspan="10" class="oc-empty">No history yet</td></tr></tbody>
+ </table>
+ </div>
+ </div>
+ </div>
+ </div>
+
+ <!-- PAPER legacy stats (hidden — Trader Journal is used for both modes) -->
+ <div id="paperStatsPanel" style="display:none !important;" aria-hidden="true">
  <div class="stats-cards-row">
  <div class="stats-card-block">
  <div class="stats-block-title">Today</div>
@@ -916,6 +899,6 @@
  </div><!-- /app-body -->
 </div><!-- /app-shell -->
 
-<script src="/static/app.js?v=171"></script>
+<script src="/static/app.js?v=255"></script>
 </body>
 </html>

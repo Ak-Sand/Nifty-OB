@@ -15,7 +15,13 @@ BASE_SL = 88.0
 
 @pytest.fixture
 def trail(app_module):
-    return app_module.compute_trailed_sl
+    """Exercise the ratchet maths at the designed 25% lock, even if live auto-trail is off."""
+
+    def _call(**kwargs):
+        kwargs.setdefault("lock_pct", 0.25)
+        return app_module.compute_trailed_sl(**kwargs)
+
+    return _call
 
 
 def _state(**overrides):

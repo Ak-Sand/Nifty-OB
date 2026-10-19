@@ -57,6 +57,8 @@ def temp_db(tmp_path, app_module, monkeypatch):
     app_module._oc_sec_id_meta.clear()
     with app_module._EXIT_CLAIMS_LOCK:
         app_module._EXIT_CLAIMS.clear()
+        if hasattr(app_module, "_EXIT_CLAIM_TS"):
+            app_module._EXIT_CLAIM_TS.clear()
     app_module._EXIT_RETRY_AFTER.clear()
     return str(db_path)
 
