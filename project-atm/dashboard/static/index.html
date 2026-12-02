@@ -1,0 +1,1112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ATM Desk — Institutional BTC Options & AI Agent</title>
+  <style>
+    :root {
+      --bg: #090d12;
+      --surface: #111722;
+      --surface-2: #161f2d;
+      --line: #222e40;
+      --text: #e6edf6;
+      --muted: #8898ad;
+      --ok: #2ee59d;
+      --warn: #f0b429;
+      --bad: #ff4d6d;
+      --accent: #3b82f6;
+      --drawer-w: 400px;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; font-family: "Inter", "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif; background: var(--bg); color: var(--text); }
+
+    /* Top IDE/Desk Header */
+    header {
+      height: 54px; padding: 0 18px; border-bottom: 1px solid var(--line);
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      background: linear-gradient(180deg, #121924, #0c1118);
+      position: sticky; top: 0; z-index: 20;
+    }
+    .hdr-left, .hdr-right { display: flex; align-items: center; gap: 10px; flex-wrap: nowrap; overflow-x: auto; }
+    .brand { font-size: 14px; font-weight: 700; letter-spacing: .08em; color: #fff; white-space: nowrap; }
+    .pill {
+      padding: 4px 10px; border-radius: 999px; background: var(--surface-2);
+      font-size: 11px; font-weight: 600; border: 1px solid var(--line); white-space: nowrap;
+      display: inline-flex; align-items: center; gap: 6px;
+    }
+    .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); } .accent { color: #60a5fa; }
+    .pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--bad); display: inline-block; }
+    .pulse.on { background: var(--ok); box-shadow: 0 0 0 0 rgba(46,229,157,.65); animation: ping 1.6s infinite; }
+    @keyframes ping {
+      0% { box-shadow: 0 0 0 0 rgba(46,229,157,.55); }
+      70% { box-shadow: 0 0 0 8px rgba(46,229,157,0); }
+      100% { box-shadow: 0 0 0 0 rgba(46,229,157,0); }
+    }
+
+    /* Navigation Tabs */
+    .tabs { display: flex; gap: 4px; background: #0b1017; padding: 3px; border-radius: 9px; border: 1px solid var(--line); }
+    .tab-btn {
+      background: transparent; color: var(--muted); border: 0; padding: 6px 13px; border-radius: 6px;
+      font-size: 12px; font-weight: 600; cursor: pointer; margin: 0; transition: all .15s;
+    }
+    .tab-btn:hover { color: var(--text); }
+    .tab-btn.active { background: var(--surface-2); color: #fff; box-shadow: inset 0 0 0 1px #2f3f57; }
+
+    .agent-toggle {
+      background: #1a273d; color: #93c5fd; border: 1px solid #2b446c;
+      padding: 6px 12px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;
+    }
+    .agent-toggle.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+
+    /* Shell Split Layout */
+    .shell { display: flex; height: calc(100vh - 54px); overflow: hidden; }
+    .workspace { flex: 1; overflow-y: auto; padding: 18px 20px 32px; min-width: 0; }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+
+    /* Cards & Grids */
+    .banner { margin-bottom: 14px; padding: 10px 14px; border-radius: 8px; background: #33200f; border: 1px solid #754614; color: #ffd79a; font-size: 12px; display: none; }
+    .banner.show { display: block; }
+    .grid-2 { display: grid; grid-template-columns: 1.25fr 1fr; gap: 14px; }
+    .grid-equal { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    @media (max-width: 1050px) { .grid-2, .grid-equal { grid-template-columns: 1fr; } }
+    .card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 14px; }
+    h2 { margin: 0 0 12px; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .09em; font-weight: 600; }
+    .big { font-size: 28px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 7px 0; font-size: 13px; }
+    .label { color: var(--muted); }
+    .muted { color: var(--muted); }
+    .bar { height: 8px; background: #0a0f15; border-radius: 999px; overflow: hidden; border: 1px solid var(--line); }
+    .fill { height: 100%; width: 0%; background: var(--ok); transition: width .35s ease; }
+    .fill.stop { background: var(--bad); }
+
+    /* Tables */
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    td, th { padding: 8px 8px; border-bottom: 1px solid #1b2433; text-align: left; }
+    th { color: var(--muted); font-weight: 600; font-size: 10.5px; text-transform: uppercase; letter-spacing: .05em; }
+
+    /* Buttons */
+    button.btn { background: var(--accent); color: #fff; border: 0; padding: 7px 12px; border-radius: 7px; cursor: pointer; font-size: 12px; font-weight: 600; }
+    button.btn.ghost { background: var(--surface-2); color: var(--text); border: 1px solid var(--line); }
+    button.btn.danger { background: #9f1239; color: #fff; }
+    button.btn:disabled { opacity: .55; cursor: not-allowed; }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+
+    /* 5x2 Analytics KPI Grid (Reference Style) */
+    .kpi-grid { display: grid; grid-template-columns: repeat(5, minmax(140px, 1fr)); gap: 10px; margin-bottom: 14px; }
+    @media (max-width: 1100px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+    .kpi {
+      background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+      padding: 13px 12px; text-align: center;
+    }
+    .kpi .k-lbl { font-size: 11px; color: var(--muted); margin-bottom: 6px; font-weight: 500; }
+    .kpi .k-val { font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+    /* Charts */
+    .chart-wrap { width: 100%; height: 240px; position: relative; }
+    svg.chart { width: 100%; height: 100%; display: block; }
+    .pie-layout { display: flex; align-items: center; justify-content: space-around; gap: 14px; flex-wrap: wrap; min-height: 220px; }
+    .legend { display: flex; flex-direction: column; gap: 8px; font-size: 12px; }
+    .legend-item { display: flex; align-items: center; gap: 8px; }
+    .swatch { width: 10px; height: 10px; border-radius: 3px; flex-shrink: 0; }
+
+    /* Logs */
+    .feed { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; max-height: 300px; overflow: auto; }
+    .feed-row { padding: 7px 0; border-bottom: 1px solid #192230; color: #cbd5e1; line-height: 1.4; }
+    .feed-row .ts { color: var(--ok); margin-right: 6px; }
+
+    /* Executive Market Status Tab */
+    .exec-grid { display: grid; grid-template-columns: repeat(4, minmax(160px, 1fr)); gap: 10px; margin-bottom: 14px; }
+    @media (max-width: 1100px) { .exec-grid { grid-template-columns: repeat(2, 1fr); } }
+    .exec-card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 13px 14px; }
+    .exec-card .ec-lbl { font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .07em; margin-bottom: 6px; font-weight: 600; }
+    .exec-card .ec-val { font-size: 18px; font-weight: 700; margin-bottom: 4px; }
+    .exec-card .ec-sub { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
+    .verdict-box {
+      border-radius: 10px; padding: 13px 16px; margin-bottom: 14px;
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+    }
+    .verdict-box.placed { background: rgba(46, 229, 157, 0.08); border: 1px solid rgba(46, 229, 157, 0.35); }
+    .verdict-box.blocked { background: rgba(240, 180, 41, 0.08); border: 1px solid rgba(240, 180, 41, 0.35); }
+    .strat-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 14px; }
+    .strat-card {
+      background: #0d131c; border: 1px solid var(--line); border-radius: 10px; padding: 14px;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .strat-card.selected { border-color: rgba(46, 229, 157, 0.55); box-shadow: 0 0 0 1px rgba(46, 229, 157, 0.15); }
+    .badge { padding: 3px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 700; text-transform: uppercase; }
+    .badge.ok { background: rgba(46, 229, 157, 0.14); color: var(--ok); }
+    .badge.warn { background: rgba(240, 180, 41, 0.14); color: var(--warn); }
+    .badge.bad { background: rgba(255, 77, 109, 0.14); color: var(--bad); }
+    .chip-tag { display: inline-block; padding: 3px 8px; margin: 2px 4px 2px 0; border-radius: 6px; background: var(--surface-2); border: 1px solid var(--line); font-size: 11px; color: #cbd5e1; }
+
+    /* Visual Trading Meters & Gauges */
+    .meter-track { position: relative; height: 8px; border-radius: 999px; background: #0a0f15; border: 1px solid var(--line); margin: 8px 0 4px; overflow: visible; }
+    .meter-fill { height: 100%; border-radius: 999px; transition: width .35s ease; }
+    .meter-pin { position: absolute; top: -4px; width: 4px; height: 14px; border-radius: 2px; background: #fff; box-shadow: 0 0 6px rgba(96,165,250,.9); transform: translateX(-50%); }
+    .meter-labels { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .gate-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 6px; }
+    .gate-pill {
+      padding: 6px 8px; border-radius: 7px; font-size: 11px; border: 1px solid var(--line);
+      background: #0b1017; display: flex; align-items: center; justify-content: space-between; gap: 4px;
+    }
+    .gate-pill.pass { border-color: rgba(46,229,157,.3); background: rgba(46,229,157,.06); }
+    .gate-pill.fail { border-color: rgba(255,77,109,.35); background: rgba(255,77,109,.07); }
+    .score-row { display: flex; align-items: center; gap: 12px; }
+
+    /* Right Collapsible IDE AI Agent Drawer */
+    aside.agent-drawer {
+      width: var(--drawer-w); border-left: 1px solid var(--line); background: #0d1219;
+      display: flex; flex-direction: column; flex-shrink: 0; transition: width .2s ease;
+    }
+    aside.agent-drawer.collapsed { width: 0; border-left: 0; overflow: hidden; }
+    @media (max-width: 960px) {
+      aside.agent-drawer { position: fixed; right: 0; top: 54px; bottom: 0; z-index: 30; width: min(100vw, 390px); box-shadow: -8px 0 28px rgba(0,0,0,.55); }
+    }
+    .drawer-hdr {
+      padding: 10px 12px; border-bottom: 1px solid var(--line);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; background: #111824;
+    }
+    .drawer-hdr select {
+      background: #0a0f15; color: var(--text); border: 1px solid var(--line);
+      border-radius: 6px; padding: 4px 8px; font-size: 11px;
+    }
+    .drawer-chips { padding: 8px 12px; border-bottom: 1px solid #182130; display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip {
+      background: var(--surface-2); color: #cbd5e1; border: 1px solid var(--line);
+      border-radius: 999px; padding: 4px 9px; font-size: 11px; cursor: pointer;
+    }
+    .chip:hover { border-color: var(--accent); color: #fff; }
+    .drawer-chat {
+      flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .msg { padding: 10px 12px; border-radius: 9px; font-size: 12.5px; line-height: 1.5; word-break: break-word; }
+    .msg.user { background: #1c2f4a; align-self: flex-end; max-width: 88%; border: 1px solid #2b4870; white-space: pre-wrap; }
+    .msg.assistant { background: #141c27; border: 1px solid var(--line); align-self: flex-start; max-width: 96%; }
+    .msg.assistant h3, .msg.assistant h4 { margin: 8px 0 4px; font-size: 13px; color: #93c5fd; font-weight: 700; }
+    .msg.assistant h3:first-child, .msg.assistant h4:first-child { margin-top: 0; }
+    .msg.assistant p { margin: 4px 0; }
+    .msg.assistant ul, .msg.assistant ol { margin: 4px 0 6px 18px; padding: 0; }
+    .msg.assistant li { margin: 2px 0; }
+    .msg.assistant code { background: #0a0f15; padding: 1px 5px; border-radius: 4px; border: 1px solid #1e293b; font-size: 11.5px; color: #7dd3fc; }
+    .msg.assistant pre.md-code { background: #080b0f; padding: 9px; border-radius: 6px; overflow-x: auto; border: 1px solid #1e293b; margin: 6px 0; }
+    .msg.assistant pre.md-code code { border: 0; padding: 0; background: transparent; color: #cbd5e1; }
+    .msg .meta { font-size: 10px; color: var(--muted); margin-bottom: 5px; }
+    pre.diff { background: #080b0f; padding: 8px; border-radius: 6px; overflow-x: auto; font-size: 11px; color: #86efac; margin: 6px 0 0; border: 1px solid #1c2938; }
+    .drawer-foot { padding: 10px 12px; border-top: 1px solid var(--line); background: #101620; }
+    .drawer-input { display: flex; gap: 6px; }
+    .drawer-input textarea {
+      flex: 1; resize: none; height: 42px; background: #090d12; color: var(--text);
+      border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; font-size: 12.5px; font-family: inherit;
+    }
+    .drawer-input textarea:focus { outline: none; border-color: var(--accent); }
+    .drawer-status { font-size: 11px; color: var(--muted); margin-top: 5px; min-height: 14px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="hdr-left">
+      <span class="brand">ATM DESK</span>
+      <span class="pill" id="mode">—</span>
+      <span class="pill" id="alive"><span class="pulse" id="pulse"></span><span>—</span></span>
+      <span class="pill" id="equity">equity —</span>
+      <span class="pill" id="book">FLAT</span>
+      <span class="pill muted" id="nextTrig">next —</span>
+    </div>
+    <div class="hdr-right">
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="market" onclick="switchTab('market')">Market Status</button>
+        <button class="tab-btn" data-tab="desk" onclick="switchTab('desk')">Live Desk</button>
+        <button class="tab-btn" data-tab="analytics" onclick="switchTab('analytics')">Trade Analytics</button>
+        <button class="tab-btn" data-tab="logs" onclick="switchTab('logs')">LLM &amp; MTM Logs</button>
+      </div>
+      <button class="agent-toggle active" id="agentToggle" onclick="toggleDrawer()">🤖 AI Agent</button>
+    </div>
+  </header>
+
+  <div class="shell">
+    <div class="workspace">
+      <div class="banner" id="banner"></div>
+
+      <!-- TAB 0: EXECUTIVE MARKET STATUS -->
+      <div class="tab-pane active" id="tab-market">
+        <div class="verdict-box blocked" id="msVerdict">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
+              <span class="badge warn" id="msVerdictBadge">WAITING</span>
+              <strong style="font-size:14px" id="msVerdictTitle">Latest Cycle Outcome</strong>
+              <span class="muted" style="font-size:11.5px" id="msCycleMeta"></span>
+            </div>
+            <div style="font-size:12.5px;color:#cbd5e1;line-height:1.45" id="msVerdictReason">No market cycle evaluated yet.</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <button class="btn" onclick="runLiveMarketCheck()" id="msScanBtn">🔍 Run Market Check Now</button>
+          </div>
+        </div>
+
+        <div class="exec-grid">
+          <div class="exec-card">
+            <div class="ec-lbl">BTC Spot &amp; Dealing Range</div>
+            <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px">
+              <div class="ec-val" id="msSpot">—</div>
+              <span class="badge warn" id="msLocBadge">—</span>
+            </div>
+            <div id="msRangeMeter"></div>
+            <div class="ec-sub" id="msWalls" style="margin-top:6px">—</div>
+          </div>
+
+          <div class="exec-card">
+            <div class="ec-lbl">LLM Condition &amp; Confidence</div>
+            <div class="score-row">
+              <div id="msConfGauge"></div>
+              <div style="min-width:0">
+                <div class="ec-val" id="msCondition" style="font-size:15px">—</div>
+                <div class="ec-sub" id="msCondMeta">—</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="exec-card">
+            <div class="ec-lbl">Volatility &amp; Momentum Meters</div>
+            <div id="msVolMeters"></div>
+          </div>
+
+          <div class="exec-card">
+            <div class="ec-lbl">Risk Gates &amp; Blackout Guard</div>
+            <div class="gate-grid" id="msGatePills"></div>
+            <div class="ec-sub" id="msGates" style="margin-top:6px">—</div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h2>LLM Executive Thesis &amp; Market Read</h2>
+            <p id="msNarrative" style="margin:0 0 12px;font-size:13.5px;line-height:1.55;color:#e2e8f0">—</p>
+            <div class="row"><span class="label">Key Drivers</span><span id="msDrivers" style="text-align:right">—</span></div>
+            <div class="row"><span class="label">Invalidation Level</span><span id="msInvalidation" class="warn" style="text-align:right">—</span></div>
+            <div class="row"><span class="label">Rule Permission</span><span id="msPerm">—</span></div>
+          </div>
+          <div class="card">
+            <h2>Active Position &amp; Monitoring Summary</h2>
+            <div id="msMonitorBox" class="muted" style="font-size:13px;line-height:1.5">Checking status…</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Shortlisted Strategies — Payoff Diagrams &amp; Win Probabilities</h2>
+          <div class="strat-cards" id="msStratCards">
+            <div class="muted" style="font-size:12.5px">No shortlisted strategies in the latest cycle.</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 1: LIVE DESK -->
+      <div class="tab-pane" id="tab-desk">
+        <div class="grid-2">
+          <div class="card">
+            <h2 id="posTitle">Position — Live Status</h2>
+            <div class="big" id="pnl">$0.0000</div>
+            <div class="muted" id="captured" style="margin:4px 0 12px; font-size:12.5px">Desk flat — waiting for trigger</div>
+            <div class="row"><span class="label">To take-profit (55%)</span><span id="tpTxt">—</span></div>
+            <div class="bar"><div class="fill" id="tpBar"></div></div>
+            <div class="row" style="margin-top:10px"><span class="label">To stop</span><span id="slTxt">—</span></div>
+            <div class="bar"><div class="fill stop" id="slBar"></div></div>
+            <div class="row" style="margin-top:12px"><span class="label">Action / Status</span><span id="action">—</span></div>
+            <div class="row"><span class="label">DTE / Expiry</span><span id="dte">—</span></div>
+            <div class="row"><span class="label">BTC Spot</span><span id="spot">—</span></div>
+            <table style="margin-top:10px">
+              <thead><tr><th>Leg</th><th>Symbol</th><th>Side</th><th>Mark</th></tr></thead>
+              <tbody id="legs"><tr><td colspan="4" class="muted">No open spread</td></tr></tbody>
+            </table>
+          </div>
+
+          <div class="card">
+            <h2>Desk &amp; Principal Controls</h2>
+            <div class="row"><span class="label">Heartbeat</span><span id="hb">—</span></div>
+            <div class="row"><span class="label">Check interval</span><span id="interval">—</span></div>
+            <div class="row"><span class="label">Entry credit</span><span id="credit">—</span></div>
+            <div class="row"><span class="label">Max loss</span><span id="maxloss">—</span></div>
+            <div class="row"><span class="label">MFE / MAE</span><span id="mfe">—</span></div>
+            <div class="row"><span class="label">Last trigger slot</span><span id="lastSlot">—</span></div>
+            <div class="btn-row" style="margin-top:14px">
+              <button class="btn ghost" onclick="cmd('status')">Status</button>
+              <button class="btn ghost" onclick="cmd('pause')">Pause</button>
+              <button class="btn ghost" onclick="cmd('resume')">Resume</button>
+              <button class="btn danger" onclick="cmd('flatten')">Flatten Now</button>
+            </div>
+            <div class="muted" id="cmdOut" style="margin-top:8px;font-size:11.5px"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Candidate Strategy Win Probabilities (PoP)</h2>
+          <table>
+            <thead><tr><th>Strategy</th><th>Win Prob (PoP)</th><th>EV</th><th>Score</th><th>Guardrails</th></tr></thead>
+            <tbody id="popBody"><tr><td colspan="5" class="muted">No evaluations recorded yet</td></tr></tbody>
+          </table>
+        </div>
+
+        <div class="grid-equal">
+          <div class="card">
+            <h2>Why This Trade — Decision Trail</h2>
+            <div class="row"><span class="label">LLM Used</span><span id="llmUsed">—</span></div>
+            <div class="row"><span class="label">Engine</span><span id="engine">—</span></div>
+            <div class="row"><span class="label">Permission</span><span id="perm">—</span></div>
+            <div class="row"><span class="label">Forced?</span><span id="forced">—</span></div>
+            <ol id="steps" style="margin:10px 0 0 18px; line-height:1.5; font-size:12.5px; padding:0"></ol>
+          </div>
+          <div class="card">
+            <h2>Gates &amp; Strike Selection</h2>
+            <table>
+              <thead><tr><th>Gate</th><th>Pass</th><th>Detail</th></tr></thead>
+              <tbody id="gates"><tr><td colspan="3" class="muted">—</td></tr></tbody>
+            </table>
+            <div class="muted" id="strikeRules" style="font-size:11.5px; margin:12px 0 6px"></div>
+            <table>
+              <thead><tr><th>Role</th><th>Symbol</th><th>Strike</th><th>Delta</th></tr></thead>
+              <tbody id="strikeBody"><tr><td colspan="4" class="muted">—</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 2: TRADE ANALYTICS (Reference Style) -->
+      <div class="tab-pane" id="tab-analytics">
+        <div class="kpi-grid">
+          <div class="kpi"><div class="k-lbl">Total Trades</div><div class="k-val accent" id="kpiTrades">0</div></div>
+          <div class="kpi"><div class="k-lbl">Net P&amp;L</div><div class="k-val" id="kpiNet">$0.00</div></div>
+          <div class="kpi"><div class="k-lbl">Win Rate</div><div class="k-val ok" id="kpiWinRate">0.0%</div></div>
+          <div class="kpi"><div class="k-lbl">Loss Rate</div><div class="k-val bad" id="kpiLossRate">0.0%</div></div>
+          <div class="kpi"><div class="k-lbl">Total Profits</div><div class="k-val ok" id="kpiGrossWin">$0.00</div></div>
+          <div class="kpi"><div class="k-lbl">Total Losses</div><div class="k-val bad" id="kpiGrossLoss">$0.00</div></div>
+          <div class="kpi"><div class="k-lbl">Profit Factor</div><div class="k-val ok" id="kpiPF">0.00</div></div>
+          <div class="kpi"><div class="k-lbl">Max Drawdown</div><div class="k-val bad" id="kpiDD">0.0%</div></div>
+          <div class="kpi"><div class="k-lbl">Avg Win</div><div class="k-val ok" id="kpiAvgWin">$0.00</div></div>
+          <div class="kpi"><div class="k-lbl">Avg Loss</div><div class="k-val bad" id="kpiAvgLoss">$0.00</div></div>
+        </div>
+
+        <div class="grid-equal">
+          <div class="card">
+            <h2>Cumulative P&amp;L</h2>
+            <div class="chart-wrap" id="cumChart"></div>
+          </div>
+          <div class="card">
+            <h2>Strategy-wise P&amp;L</h2>
+            <div class="pie-layout" id="stratChart"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Closed Trade Details</h2>
+          <table>
+            <thead>
+              <tr><th>Trade ID</th><th>Strategy</th><th>Expiry</th><th>Credit</th><th>Exit Debit</th><th>Net P&amp;L</th><th>Hold</th><th>Exit Reason</th><th>Lesson</th></tr>
+            </thead>
+            <tbody id="closedBody"><tr><td colspan="9" class="muted">No closed trades yet</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- TAB 3: LLM & MTM LOGS -->
+      <div class="tab-pane" id="tab-logs">
+        <div class="card">
+          <h2>Raw LLM Trace (Prompts &amp; Responses)</h2>
+          <div class="feed" id="traceFeed"></div>
+        </div>
+        <div class="card">
+          <h2>MTM Heartbeat Tape</h2>
+          <div class="feed" id="feed"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- RIGHT COLLAPSIBLE IDE AI AGENT PANEL -->
+    <aside class="agent-drawer" id="agentDrawer">
+      <div class="drawer-hdr">
+        <div style="display:flex;align-items:center;gap:6px;min-width:0">
+          <strong style="font-size:12px;white-space:nowrap">🤖 AI Agent</strong>
+          <select id="daySelect" onchange="loadJournal(this.value)" style="max-width:155px"></select>
+        </div>
+        <div style="display:flex;gap:4px">
+          <button class="btn ghost" style="padding:4px 8px;font-size:11px" onclick="newAgentChat()" title="Start a fresh chat thread">+ New</button>
+          <button class="btn ghost" style="padding:4px 7px;font-size:11px" onclick="restartFactory()" title="Restart factory loop after code edits">🔄</button>
+          <button class="btn ghost" style="padding:4px 7px;font-size:11px" onclick="toggleDrawer()" title="Collapse panel">✕</button>
+        </div>
+      </div>
+      <div class="drawer-chips">
+        <span class="chip" onclick="quickPrompt('What is the current BTC market condition and next trigger?')">Market Check</span>
+        <span class="chip" onclick="quickPrompt('Scan the live BTC market and evaluate strategies now')">Scan &amp; Score</span>
+        <span class="chip" onclick="quickPrompt('Show CFO win rate, profit factor, and equity growth')">CFO Report</span>
+        <span class="chip" onclick="document.getElementById('agentInput').value='Remember that ';document.getElementById('agentInput').focus();">🧠 Remember</span>
+      </div>
+      <div class="drawer-chat" id="chatBox">
+        <div class="muted" style="font-size:12px">Ask Ollama anything — market analysis, config updates, or code edits (auto-verified by pytest).</div>
+      </div>
+      <div class="drawer-foot">
+        <div class="drawer-input">
+          <textarea id="agentInput" placeholder="Prompt Ollama (desk, config, or code edit)..." onkeydown="if(event.key==='Enter' && !event.shiftKey){event.preventDefault();sendAgentPrompt();}"></textarea>
+          <button class="btn" onclick="sendAgentPrompt()" id="sendBtn">Send</button>
+        </div>
+        <div class="drawer-status" id="agentStatus"></div>
+      </div>
+    </aside>
+  </div>
+
+  <script>
+    function money(n, dp = 4) {
+      const x = Number(n || 0);
+      return (x < 0 ? '-' : '') + '$' + Math.abs(x).toFixed(dp);
+    }
+    function pct(n) { return (Number(n || 0) * 100).toFixed(1) + '%'; }
+    function esc(s) { return String(s == null ? '' : s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+    function renderMd(raw) {
+      let s = esc(raw || '');
+      const blocks = [];
+      s = s.replace(/```[a-zA-Z0-9_-]*\n([\s\S]*?)```/g, (_, code) => {
+        blocks.push(`<pre class="md-code"><code>${code.trimEnd()}</code></pre>`);
+        return `@@BLOCK_${blocks.length - 1}@@`;
+      });
+      const lines = s.split('\n');
+      let out = [], inUl = false;
+      const closeUl = () => { if (inUl) { out.push('</ul>'); inUl = false; } };
+      const inline = t => t
+        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/`([^`]+)`/g, '<code>$1</code>');
+
+      for (const ln of lines) {
+        const t = ln.trim();
+        if (/^@@BLOCK_\d+@@$/.test(t)) {
+          closeUl();
+          out.push(blocks[Number(t.slice(8, -2))]);
+        } else if (t.startsWith('### ')) {
+          closeUl();
+          out.push(`<h4>${inline(t.slice(4))}</h4>`);
+        } else if (t.startsWith('## ') || t.startsWith('# ')) {
+          closeUl();
+          out.push(`<h3>${inline(t.replace(/^#+\s+/, ''))}</h3>`);
+        } else if (/^[-*•]\s+/.test(t) || /^\d+\.\s+/.test(t)) {
+          if (!inUl) { out.push('<ul>'); inUl = true; }
+          out.push(`<li>${inline(t.replace(/^([-*•]|\d+\.)\s+/, ''))}</li>`);
+        } else if (!t) {
+          closeUl();
+        } else {
+          closeUl();
+          out.push(`<p>${inline(t)}</p>`);
+        }
+      }
+      closeUl();
+      return out.join('');
+    }
+
+    function switchTab(name) {
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+      document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
+      localStorage.setItem('ATM_TAB', name);
+    }
+    function toggleDrawer() {
+      const dr = document.getElementById('agentDrawer');
+      const tg = document.getElementById('agentToggle');
+      const collapsed = dr.classList.toggle('collapsed');
+      tg.classList.toggle('active', !collapsed);
+      localStorage.setItem('ATM_DRAWER_COLLAPSED', collapsed ? '1' : '0');
+    }
+
+    (function restoreUi() {
+      const tab = localStorage.getItem('ATM_TAB');
+      if (tab && document.getElementById('tab-' + tab)) switchTab(tab);
+      if (localStorage.getItem('ATM_DRAWER_COLLAPSED') === '1') toggleDrawer();
+    })();
+
+    function renderCumChart(series) {
+      const wrap = document.getElementById('cumChart');
+      if (!series || !series.length) {
+        wrap.innerHTML = '<div class="muted" style="padding:80px 0;text-align:center;font-size:12.5px">No closed trades yet to plot Cumulative P&amp;L.</div>';
+        return;
+      }
+      const pts = [{ date: 'Start', cum_pnl: 0 }, ...series];
+      const W = 540, H = 220, padL = 56, padR = 18, padT = 16, padB = 30;
+      const vals = pts.map(p => Number(p.cum_pnl || 0));
+      let minV = Math.min(0, ...vals), maxV = Math.max(0, ...vals);
+      if (minV === maxV) { minV -= 1; maxV += 1; }
+      const span = maxV - minV;
+      const xAt = i => padL + (i / Math.max(1, pts.length - 1)) * (W - padL - padR);
+      const yAt = v => padT + ((maxV - v) / span) * (H - padT - padB);
+
+      let grid = '';
+      for (let g = 0; g <= 4; g++) {
+        const v = minV + (span * g) / 4;
+        const y = yAt(v);
+        grid += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#1f2b3d" stroke-dasharray="3,3" />`;
+        grid += `<text x="${padL - 8}" y="${y + 4}" fill="#8898ad" font-size="10" text-anchor="end">${money(v, 2)}</text>`;
+      }
+      const y0 = yAt(0);
+      grid += `<line x1="${padL}" y1="${y0}" x2="${W - padR}" y2="${y0}" stroke="#334155" />`;
+
+      const coords = pts.map((p, i) => [xAt(i), yAt(Number(p.cum_pnl || 0)), p]);
+      const lineD = coords.map((c, i) => (i === 0 ? 'M' : 'L') + c[0].toFixed(1) + ',' + c[1].toFixed(1)).join(' ');
+      const areaD = lineD + ` L${coords[coords.length - 1][0].toFixed(1)},${y0.toFixed(1)} L${coords[0][0].toFixed(1)},${y0.toFixed(1)} Z`;
+      const dots = coords.map(c => `<circle cx="${c[0].toFixed(1)}" cy="${c[1].toFixed(1)}" r="3.6" fill="#3b82f6" stroke="#0b0f14" stroke-width="1.5"><title>${esc(c[2].date)}: ${money(c[2].cum_pnl, 4)}</title></circle>`).join('');
+      const labels = coords.filter((_, i) => i === 0 || i === coords.length - 1 || i % Math.ceil(coords.length / 4) === 0)
+        .map(c => `<text x="${c[0].toFixed(1)}" y="${H - 8}" fill="#8898ad" font-size="10" text-anchor="middle">${esc(c[2].date)}</text>`).join('');
+
+      wrap.innerHTML = `<svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+        <defs><linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3b82f6" stop-opacity="0.32"/><stop offset="100%" stop-color="#3b82f6" stop-opacity="0.0"/></linearGradient></defs>
+        ${grid}<path d="${areaD}" fill="url(#areaGrad)"/><path d="${lineD}" fill="none" stroke="#3b82f6" stroke-width="2.2"/>${dots}${labels}
+      </svg>`;
+    }
+
+    function renderStratChart(byStrategy) {
+      const wrap = document.getElementById('stratChart');
+      const entries = Object.entries(byStrategy || {});
+      if (!entries.length) {
+        wrap.innerHTML = '<div class="muted" style="font-size:12.5px">No strategy breakdown yet.</div>';
+        return;
+      }
+      const colors = ['#2ee59d', '#3b82f6', '#f0b429', '#ff4d6d'];
+      const totalAbs = entries.reduce((s, [, v]) => s + Math.max(0.0001, Math.abs(Number(v.net_pnl || 0))), 0);
+      const R = 74, CX = 95, CY = 95;
+      let startAng = -Math.PI / 2;
+      let paths = '';
+      let legend = '';
+
+      entries.forEach(([name, st], idx) => {
+        const val = Number(st.net_pnl || 0);
+        const frac = Math.max(0.0001, Math.abs(val)) / totalAbs;
+        const endAng = startAng + frac * Math.PI * 2;
+        const col = val < 0 ? '#ff4d6d' : colors[idx % colors.length];
+        if (entries.length === 1) {
+          paths += `<circle cx="${CX}" cy="${CY}" r="${R}" fill="${col}" stroke="#0d131a" stroke-width="2"/>`;
+        } else {
+          const x1 = CX + R * Math.cos(startAng), y1 = CY + R * Math.sin(startAng);
+          const x2 = CX + R * Math.cos(endAng), y2 = CY + R * Math.sin(endAng);
+          const large = frac > 0.5 ? 1 : 0;
+          paths += `<path d="M${CX},${CY} L${x1.toFixed(2)},${y1.toFixed(2)} A${R},${R} 0 ${large},1 ${x2.toFixed(2)},${y2.toFixed(2)} Z" fill="${col}" stroke="#0d131a" stroke-width="2"/>`;
+        }
+        startAng = endAng;
+        legend += `<div class="legend-item"><span class="swatch" style="background:${col}"></span><span><strong>${esc(name)}</strong>: <span class="${val >= 0 ? 'ok' : 'bad'}">${money(val, 4)}</span> (${(frac * 100).toFixed(1)}% · ${st.trades}t)</span></div>`;
+      });
+
+      wrap.innerHTML = `<svg width="190" height="190" viewBox="0 0 190 190">${paths}<circle cx="${CX}" cy="${CY}" r="36" fill="#111722"/></svg><div class="legend">${legend}</div>`;
+    }
+
+    function renderPayoffSvg(ev, fallbackSpot) {
+      const plan = ev.plan || null;
+      const W = 340, H = 155, padL = 44, padR = 16, padT = 16, padB = 26;
+      let xs = [], ys = [], spot = Number(fallbackSpot || (plan && plan.spot_at_entry) || 60000);
+      let bes = [], strikeMarks = [];
+
+      if (plan && plan.legs && plan.legs.length) {
+        const legs = plan.legs;
+        const strikes = legs.map(l => Number(l.strike));
+        const minK = Math.min(...strikes, spot);
+        const maxK = Math.max(...strikes, spot);
+        const spanK = Math.max(maxK - minK, spot * 0.06);
+        const lo = minK - spanK * 0.35, hi = maxK + spanK * 0.35;
+        const cv = 0.001;
+        const size = Number(plan.size || 1);
+        const creditPts = Number(plan.estimated_credit || 0) / Math.max(size * cv, 1e-9);
+        const steps = 60;
+        for (let i = 0; i <= steps; i++) {
+          const s = lo + (hi - lo) * (i / steps);
+          let intr = 0;
+          legs.forEach(l => {
+            const k = Number(l.strike);
+            const raw = l.option_type === 'call' ? Math.max(0, s - k) : Math.max(0, k - s);
+            intr += (l.side === 'sell' ? -raw : raw) * Number(l.size || size);
+          });
+          xs.push(s);
+          ys.push((intr + creditPts * size) * cv);
+        }
+        bes = plan.breakevens || [];
+        strikeMarks = legs.map(l => ({ k: Number(l.strike), lbl: `${l.side === 'sell' ? 'S' : 'B'}${Math.round(Number(l.strike) / 1000)}k` }));
+      } else {
+        // Clean schematic payoff if legacy cycle lacked legs
+        const s = ev.strategy;
+        const pts = s === 'BULL_PUT_SPREAD'
+          ? [[0.92, -1], [0.95, -1], [0.98, 0.5], [1.05, 0.5]]
+          : s === 'BEAR_CALL_SPREAD'
+          ? [[0.95, 0.5], [1.02, 0.5], [1.05, -1], [1.08, -1]]
+          : [[0.90, -1], [0.93, -1], [0.96, 0.6], [1.04, 0.6], [1.07, -1], [1.10, -1]];
+        xs = pts.map(p => spot * p[0]);
+        ys = pts.map(p => p[1]);
+      }
+
+      const xMin = xs[0], xMax = xs[xs.length - 1];
+      let yMin = Math.min(-0.05, ...ys), yMax = Math.max(0.05, ...ys);
+      const yPad = (yMax - yMin) * 0.15;
+      yMin -= yPad; yMax += yPad;
+      const px = x => padL + ((x - xMin) / Math.max(1e-9, xMax - xMin)) * (W - padL - padR);
+      const py = y => padT + ((yMax - y) / Math.max(1e-9, yMax - yMin)) * (H - padT - padB);
+      const y0 = py(0);
+
+      const coords = xs.map((x, i) => [px(x), py(ys[i])]);
+      const lineD = coords.map((c, i) => (i === 0 ? 'M' : 'L') + c[0].toFixed(1) + ',' + c[1].toFixed(1)).join(' ');
+      const areaD = lineD + ` L${coords[coords.length - 1][0].toFixed(1)},${y0.toFixed(1)} L${coords[0][0].toFixed(1)},${y0.toFixed(1)} Z`;
+      const cid = 'pf_' + Math.random().toString(36).slice(2, 8);
+      const sx = px(Math.max(xMin, Math.min(xMax, spot)));
+
+      const beMarks = bes.map(b => {
+        const bx = px(b);
+        return `<circle cx="${bx.toFixed(1)}" cy="${y0.toFixed(1)}" r="3.2" fill="#f0b429"/><text x="${bx.toFixed(1)}" y="${(y0 - 6).toFixed(1)}" fill="#f0b429" font-size="9" text-anchor="middle">BE $${Number(b).toLocaleString()}</text>`;
+      }).join('');
+
+      return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:155px;display:block;background:#090d13;border-radius:8px;border:1px solid #1b2535">
+        <defs>
+          <clipPath id="${cid}_pos"><rect x="${padL}" y="${padT}" width="${W - padL - padR}" height="${Math.max(0, y0 - padT)}"/></clipPath>
+          <clipPath id="${cid}_neg"><rect x="${padL}" y="${y0}" width="${W - padL - padR}" height="${Math.max(0, H - padB - y0)}"/></clipPath>
+        </defs>
+        <line x1="${padL}" y1="${y0.toFixed(1)}" x2="${W - padR}" y2="${y0.toFixed(1)}" stroke="#334155" stroke-dasharray="3,3"/>
+        <line x1="${sx.toFixed(1)}" y1="${padT}" x2="${sx.toFixed(1)}" y2="${H - padB}" stroke="#60a5fa" stroke-dasharray="3,3"/>
+        <text x="${sx.toFixed(1)}" y="${padT + 9}" fill="#60a5fa" font-size="9" text-anchor="middle">Spot</text>
+        <path d="${areaD}" fill="rgba(46,229,157,0.22)" clip-path="url(#${cid}_pos)"/>
+        <path d="${areaD}" fill="rgba(255,77,109,0.22)" clip-path="url(#${cid}_neg)"/>
+        <path d="${lineD}" fill="none" stroke="#2ee59d" stroke-width="2.2" clip-path="url(#${cid}_pos)"/>
+        <path d="${lineD}" fill="none" stroke="#ff4d6d" stroke-width="2.2" clip-path="url(#${cid}_neg)"/>
+        ${beMarks}
+        <text x="${padL - 5}" y="${padT + 8}" fill="#2ee59d" font-size="9" text-anchor="end">${plan ? money(plan.estimated_credit, 2) : '+Max'}</text>
+        <text x="${padL - 5}" y="${H - padB}" fill="#ff4d6d" font-size="9" text-anchor="end">${plan ? ('-' + money(plan.max_loss, 2)) : '-Max'}</text>
+        <text x="${padL}" y="${H - 7}" fill="#8898ad" font-size="9">$${Math.round(xMin).toLocaleString()}</text>
+        <text x="${W - padR}" y="${H - 7}" fill="#8898ad" font-size="9" text-anchor="end">$${Math.round(xMax).toLocaleString()}</text>
+      </svg>`;
+    }
+
+    function renderSemiGauge(pctVal, color) {
+      const p = Math.max(0, Math.min(1, Number(pctVal || 0)));
+      const r = 34, cx = 44, cy = 44;
+      const circ = Math.PI * r;
+      const dash = (p * circ).toFixed(1);
+      return `<svg width="88" height="54" viewBox="0 0 88 54" style="flex-shrink:0">
+        <path d="M ${cx-r} ${cy} A ${r} ${r} 0 0 1 ${cx+r} ${cy}" fill="none" stroke="#1e293b" stroke-width="8" stroke-linecap="round"/>
+        <path d="M ${cx-r} ${cy} A ${r} ${r} 0 0 1 ${cx+r} ${cy}" fill="none" stroke="${color}" stroke-width="8" stroke-linecap="round" stroke-dasharray="${dash} ${circ.toFixed(1)}"/>
+        <text x="${cx}" y="${cy-4}" fill="#e6edf6" font-size="13" font-weight="700" text-anchor="middle">${Math.round(p * 100)}%</text>
+      </svg>`;
+    }
+
+    function formatGateLabel(raw) {
+      const s = String(raw || '');
+      if (s.includes('funding_window_blackout')) return 'Funding Blackout (30m around 00/08/16 UTC)';
+      if (s.includes('us_cash_open_blackout')) return 'US Equity Open Blackout (19:00–19:30 IST)';
+      if (s.includes('blackout')) return 'Event/Session Blackout Window';
+      if (s.includes('htf_conflict')) return 'HTF Trend Conflict (Weekly/Daily/4H mixed)';
+      if (s.includes('vol_not_rich')) return 'IV / RVol below threshold';
+      if (s.includes('location_mismatch')) return 'Spot location unfavorable for side';
+      return s;
+    }
+
+    function renderMarketStatus(d) {
+      const ms = d.market_summary || {};
+      const st = ms.structure || {};
+      const strat = ms.strategist || {};
+      const out = ms.outcome || {};
+      const open = d.open_spread;
+      const evals = ms.evaluations || [];
+
+      // Outcome Verdict Banner
+      const vb = document.getElementById('msVerdict');
+      const vBadge = document.getElementById('msVerdictBadge');
+      const vTitle = document.getElementById('msVerdictTitle');
+      const vReason = document.getElementById('msVerdictReason');
+      const vMeta = document.getElementById('msCycleMeta');
+
+      vMeta.textContent = ms.at ? ('Cycle ' + (ms.cycle_id || '') + ' · ' + ms.at.slice(0, 19).replace('T', ' ') + ' UTC') : '';
+      if (out.placed) {
+        vb.className = 'verdict-box placed';
+        vBadge.className = 'badge ok';
+        vBadge.textContent = 'TRADE PLACED';
+        vTitle.textContent = (out.selected_strategy || 'Spread') + (out.win_probability ? (' · PoP ' + pct(out.win_probability)) : '');
+        vReason.textContent = out.reason || 'Strategy passed PoP and CRO risk rules.';
+      } else if (ms.cycle_id) {
+        vb.className = 'verdict-box blocked';
+        vBadge.className = 'badge warn';
+        vBadge.textContent = 'NOT PLACED';
+        vTitle.textContent = out.selected_strategy ? ('Evaluated ' + out.selected_strategy + ' — Held Back') : ('Stand Aside · ' + (strat.market_condition || st.trade_permission || 'No Trade'));
+        vReason.textContent = out.reason || (strat.narrative || 'No candidate strategy passed entry rules.');
+      } else {
+        vb.className = 'verdict-box blocked';
+        vBadge.className = 'badge warn';
+        vBadge.textContent = 'WAITING';
+        vTitle.textContent = 'Awaiting First Trigger';
+        vReason.textContent = 'Click "Run Market Check Now" or wait for the next IST session trigger.';
+      }
+
+      // Card 1: BTC Spot & Dealing Range Meter
+      const spot = Number(st.spot || (open && open.spot_at_entry) || 0);
+      document.getElementById('msSpot').textContent = spot ? ('$' + spot.toLocaleString(undefined, {maximumFractionDigits: 1})) : '—';
+      const loc = st.location || '—';
+      const locEl = document.getElementById('msLocBadge');
+      locEl.textContent = loc;
+      locEl.className = 'badge ' + (loc === 'discount' ? 'ok' : (loc === 'premium' ? 'bad' : 'accent'));
+      if (st.dealing_low && st.dealing_high && st.dealing_high > st.dealing_low) {
+        const posPct = Math.max(2, Math.min(98, ((spot - st.dealing_low) / (st.dealing_high - st.dealing_low)) * 100));
+        document.getElementById('msRangeMeter').innerHTML = `
+          <div class="meter-track"><div class="meter-fill" style="width:100%;background:linear-gradient(90deg,#2ee59d33,#3b82f633,#ff4d6d33)"></div><div class="meter-pin" style="left:${posPct.toFixed(1)}%"></div></div>
+          <div class="meter-labels"><span>$${Math.round(st.dealing_low).toLocaleString()}</span><span>Eq $${Math.round(st.equilibrium).toLocaleString()}</span><span>$${Math.round(st.dealing_high).toLocaleString()}</span></div>
+        `;
+      } else {
+        document.getElementById('msRangeMeter').innerHTML = '';
+      }
+      document.getElementById('msWalls').textContent = (st.call_wall || st.put_wall)
+        ? `Put Wall $${Math.round(st.put_wall || 0).toLocaleString()} · Call Wall $${Math.round(st.call_wall || 0).toLocaleString()}`
+        : 'OI walls unavailable';
+
+      // Card 2: LLM Condition & Confidence Dial
+      const prov = strat._provenance || {};
+      const condColor = strat.event_risk === 'blackout' ? '#ff4d6d' : (strat.bias_accepted === 'bull' ? '#2ee59d' : (strat.bias_accepted === 'bear' ? '#f0b429' : '#60a5fa'));
+      document.getElementById('msConfGauge').innerHTML = renderSemiGauge(strat.confidence != null ? strat.confidence : 0, condColor);
+      document.getElementById('msCondition').textContent = strat.market_condition || st.htf_bias || '—';
+      document.getElementById('msCondition').style.color = condColor;
+      document.getElementById('msCondMeta').textContent = `Bias: ${strat.bias_accepted || '—'} · ${prov.llm_used ? ('Ollama ' + (prov.llm_model || '')) : 'Rules fallback'}`;
+
+      // Card 3: Volatility & Momentum Meters (IV vs RVol, ADX, RSI)
+      const ivNum = st.atm_iv != null ? (Number(st.atm_iv) > 3 ? Number(st.atm_iv) : Number(st.atm_iv) * 100) : 0;
+      const rvNum = st.realized_vol_14 != null ? Number(st.realized_vol_14) : 0;
+      const adxNum = Number(st.adx_14 || 0);
+      const rsiNum = Number(st.rsi_14 || 50);
+      document.getElementById('msVolMeters').innerHTML = `
+        <div class="meter-labels"><span>ATM IV <strong>${ivNum.toFixed(1)}%</strong></span><span>RVol <strong>${rvNum.toFixed(1)}%</strong></span></div>
+        <div class="meter-track"><div class="meter-fill" style="width:${Math.min(100, ivNum).toFixed(0)}%;background:#3b82f6"></div></div>
+        <div class="meter-labels" style="margin-top:6px"><span>ADX <strong>${adxNum.toFixed(1)}</strong> (${adxNum >= 25 ? 'Trend' : 'Range'})</span><span>RSI <strong>${rsiNum.toFixed(1)}</strong></span></div>
+        <div class="meter-track"><div class="meter-fill" style="width:${Math.min(100, rsiNum).toFixed(0)}%;background:${rsiNum > 70 ? '#ff4d6d' : (rsiNum < 30 ? '#2ee59d' : '#f0b429')}"></div></div>
+        <div class="ec-sub" style="margin-top:5px">EM ±$${Math.round(st.expected_move || 0).toLocaleString()} · EMA20/50 ${Math.round(st.ema_20 || 0)}/${Math.round(st.ema_50 || 0)}</div>
+      `;
+
+      // Card 4: Risk Gates & Blackout Status
+      const gf = st.gate_failures || [];
+      const hasBlackout = gf.some(g => g.includes('blackout'));
+      const hasConflict = gf.some(g => g.includes('htf_conflict'));
+      const hasVolFail = gf.some(g => g.includes('vol_not_rich'));
+      const hasLocFail = gf.some(g => g.includes('location_mismatch'));
+      const gateTiles = [
+        ['HTF Bias', !hasConflict],
+        ['Vol Rich', !hasVolFail],
+        ['Blackout', !hasBlackout],
+        ['Location', !hasLocFail],
+      ];
+      document.getElementById('msGatePills').innerHTML = gateTiles.map(([nm, ok]) =>
+        `<div class="gate-pill ${ok ? 'pass' : 'fail'}"><span>${nm}</span><strong class="${ok ? 'ok' : 'bad'}">${ok ? 'PASS' : 'HOLD'}</strong></div>`
+      ).join('');
+      document.getElementById('msGates').textContent = gf.length
+        ? gf.map(formatGateLabel).join(' · ')
+        : 'All risk & timing gates clear';
+
+      // LLM Thesis Card
+      document.getElementById('msNarrative').textContent = strat.narrative || 'No LLM analysis recorded in the latest cycle yet.';
+      document.getElementById('msDrivers').innerHTML = (strat.drivers || []).map(x => `<span class="chip-tag">${esc(x)}</span>`).join('') || '—';
+      document.getElementById('msInvalidation').textContent = strat.invalidation || '—';
+      document.getElementById('msPerm').textContent = st.trade_permission || '—';
+
+      // Monitoring Summary Box
+      const mb = document.getElementById('msMonitorBox');
+      if (open) {
+        const m = d.mtm || {};
+        mb.innerHTML = `
+          <div class="row"><span class="label">Open Strategy</span><strong>${esc(open.strategy)} (${esc(open.expiry)} · ${m.dte != null ? m.dte + 'd' : open.dte_at_entry + 'd'})</strong></div>
+          <div class="row"><span class="label">Live P&amp;L / Captured</span><strong class="${(open.pnl || 0) >= 0 ? 'ok' : 'bad'}">${money(open.pnl, 4)} (${pct(open.credit_captured_pct)} / ${pct(d.tp_capture)} TP)</strong></div>
+          <div class="row"><span class="label">Management Action</span><span><strong>${esc(m.action || 'hold')}</strong> · ${esc(m.action_why || 'thesis_intact')}</span></div>
+          <div class="row"><span class="label">Exit Rules</span><span class="muted">TP @ +${pct(d.tp_capture)} · SL @ -${pct(d.stop_fraction)} max loss · Forced close ≤ 2 DTE</span></div>
+        `;
+      } else {
+        mb.innerHTML = `
+          <div class="row"><span class="label">Status</span><strong class="accent">FLAT (No Open Spread)</strong></div>
+          <div class="row"><span class="label">Factory Loop</span><span class="${d.factory_alive ? 'ok' : 'bad'}">${d.factory_alive ? 'Running & Watching' : 'Stopped'}</span></div>
+          <div class="row"><span class="label">Next Scheduled Trigger</span><span>${d.next_trigger_ist ? esc(d.next_trigger_ist.slice(0, 16).replace('T', ' ') + ' IST') : '—'}</span></div>
+          <div class="row"><span class="label">Active Triggers (IST)</span><span class="muted">${esc((d.trigger_times_ist || []).join(', '))}</span></div>
+        `;
+      }
+
+      // Shortlisted Strategies + Payoff Diagrams
+      const cardsWrap = document.getElementById('msStratCards');
+      let list = evals;
+      if (!list.length && (strat.candidate_strategies || []).length) {
+        list = strat.candidate_strategies.map(s => ({
+          strategy: s,
+          win_probability: 0,
+          expected_value: 0,
+          score: 0,
+          guardrail_passed: false,
+          reject_reasons: ['No qualifying liquid spread on chain'],
+          plan: null,
+        }));
+      }
+      if (!list.length) {
+        cardsWrap.innerHTML = `<div class="muted" style="font-size:12.5px">No strategies shortlisted in the latest cycle (${esc(strat.market_condition || 'stand aside')}). Click <strong>Run Market Check Now</strong> to run a fresh scan.</div>`;
+        return;
+      }
+
+      cardsWrap.innerHTML = list.map(ev => {
+        const isWinner = out.selected_strategy === ev.strategy && ev.guardrail_passed;
+        const badgeCls = isWinner ? 'ok' : (ev.guardrail_passed ? 'warn' : 'bad');
+        const badgeTxt = isWinner ? '🏆 Selected' : (ev.guardrail_passed ? 'Passed' : 'Rejected');
+        const p = ev.plan || {};
+        const legsHtml = (p.legs || []).map(l =>
+          `<tr><td>${esc(l.side.toUpperCase())} ${l.size}x</td><td><code>${esc(l.symbol)}</code></td><td>$${Number(l.strike).toLocaleString()}</td><td>${l.delta != null ? Number(l.delta).toFixed(3) : '—'}</td><td>$${Number(l.mark_price || 0).toFixed(1)}</td></tr>`
+        ).join('');
+        return `<div class="strat-card ${isWinner ? 'selected' : ''}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <strong style="font-size:13.5px">${esc(ev.strategy)}</strong>
+            <div style="display:flex;gap:6px;align-items:center">
+              ${ev.win_probability ? `<span class="pill ok">PoP ${pct(ev.win_probability)}</span>` : ''}
+              <span class="badge ${badgeCls}">${badgeTxt}</span>
+            </div>
+          </div>
+          ${renderPayoffSvg(ev, spot)}
+          <div class="row" style="margin:0;font-size:12px">
+            <span>Max Profit: <strong class="ok">${p.estimated_credit != null ? money(p.estimated_credit, 3) : '—'}</strong></span>
+            <span>Max Loss: <strong class="bad">${p.max_loss != null ? money(p.max_loss, 3) : '—'}</strong></span>
+            <span>EV: <strong>${ev.expected_value != null ? money(ev.expected_value, 3) : '—'}</strong></span>
+          </div>
+          <div class="muted" style="font-size:11.5px">
+            ${p.expiry ? `Expiry: ${esc(p.expiry)} (${p.dte}d) · ` : ''}
+            ${(p.breakevens && p.breakevens.length) ? ('Breakeven: $' + p.breakevens.map(b => Number(b).toLocaleString()).join(' / $') + ' · ') : ''}
+            ${ev.guardrail_passed ? 'All risk guardrails passed' : ('Blocked: ' + esc((ev.reject_reasons || []).join(', ')))}
+          </div>
+          ${legsHtml ? `<table><thead><tr><th>Side</th><th>Contract</th><th>Strike</th><th>Delta</th><th>Mark</th></tr></thead><tbody>${legsHtml}</tbody></table>` : ''}
+        </div>`;
+      }).join('');
+    }
+
+    async function runLiveMarketCheck() {
+      const btn = document.getElementById('msScanBtn');
+      btn.disabled = true;
+      btn.textContent = '⏳ Running Ollama & PoP Scan...';
+      try {
+        const token = localStorage.getItem('DASHBOARD_TOKEN') || 'change-me';
+        await fetch('/api/agent/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Dashboard-Token': token },
+          body: JSON.stringify({ prompt: 'Scan the live BTC market and evaluate strategies now' })
+        });
+        await refresh();
+        await loadJournal(selectedSession);
+        await loadTraces();
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '🔍 Run Market Check Now';
+      }
+    }
+
+    async function refresh() {
+      const r = await fetch('/api/status');
+      const d = await r.json();
+      renderMarketStatus(d);
+      const open = d.open_spread;
+      const alive = !!d.monitoring_alive;
+
+      document.getElementById('mode').textContent = d.dry_run ? 'PAPER' : 'LIVE ' + (d.delta_env || '').toUpperCase();
+      document.getElementById('mode').className = 'pill ' + (d.dry_run ? 'ok' : 'warn');
+      document.getElementById('pulse').className = 'pulse' + (alive ? ' on' : '');
+      document.getElementById('alive').className = 'pill ' + (alive ? 'ok' : 'bad');
+      document.getElementById('alive').lastElementChild.textContent = open ? (alive ? 'MONITORING' : 'STALE') : (d.factory_alive ? 'RUNNING · IDLE' : 'STOPPED');
+      document.getElementById('equity').textContent = 'Equity ' + money(d.equity, 2);
+      document.getElementById('book').textContent = open ? ('OPEN · ' + open.strategy) : 'FLAT';
+      document.getElementById('book').className = 'pill ' + (open ? 'ok' : '');
+      document.getElementById('nextTrig').textContent = d.next_trigger_ist ? ('Next ' + d.next_trigger_ist.slice(11, 16) + ' IST') : 'next —';
+
+      const banner = document.getElementById('banner');
+      if (d.warning) { banner.textContent = d.warning; banner.className = 'banner show'; }
+      else { banner.className = 'banner'; }
+
+      // Live Desk Tab
+      const m = d.mtm || {};
+      const p = d.progress || {};
+      const age = d.mtm_age_seconds == null ? '—' : (d.mtm_age_seconds.toFixed(0) + 's ago');
+      document.getElementById('posTitle').textContent = open ? ('Open Position — ' + open.strategy) : 'Desk Flat — Next Cycle Ready';
+      document.getElementById('pnl').textContent = open ? money(p.pnl_usd, 4) : money(d.cfo ? d.cfo.net_pnl : 0, 4);
+      document.getElementById('pnl').className = 'big ' + (((open ? p.pnl_usd : (d.cfo ? d.cfo.net_pnl : 0)) >= 0) ? 'ok' : 'bad');
+      document.getElementById('captured').textContent = open
+        ? ('Credit captured ' + pct(p.captured_pct) + ' · target ' + pct(d.tp_capture))
+        : ('Realized Net P&L across ' + ((d.cfo && d.cfo.total_trades) || 0) + ' trade(s) · Next trigger ' + (d.next_trigger_ist ? d.next_trigger_ist.slice(0, 16).replace('T', ' ') + ' IST' : '—'));
+      document.getElementById('tpBar').style.width = ((p.tp_progress || 0) * 100).toFixed(1) + '%';
+      document.getElementById('slBar').style.width = ((p.stop_progress || 0) * 100).toFixed(1) + '%';
+      document.getElementById('tpTxt').textContent = open ? (pct(p.captured_pct) + ' / ' + pct(d.tp_capture)) : '—';
+      document.getElementById('slTxt').textContent = open ? (money(p.pnl_usd) + ' / stop ' + money(-(p.stop_usd || 0))) : '—';
+      document.getElementById('action').textContent = open ? ((m.action || '—') + (m.action_why ? (' · ' + m.action_why) : '')) : 'Waiting for trigger';
+      document.getElementById('dte').textContent = open ? ((m.dte != null ? m.dte + 'd' : '—') + ' · ' + open.expiry) : '—';
+      document.getElementById('spot').textContent = (open && m.spot) ? ('$' + Number(m.spot).toLocaleString()) : '—';
+
+      document.getElementById('hb').textContent = (d.factory_alive || alive) ? ('alive · ' + age) : ('dead · ' + age);
+      document.getElementById('interval').textContent = (d.mtm_interval_seconds || 5) + 's';
+      document.getElementById('credit').textContent = open ? money(p.entry_credit) : '—';
+      document.getElementById('maxloss').textContent = open ? money(p.max_loss) : '—';
+      document.getElementById('mfe').textContent = open ? (pct(m.mfe) + ' / ' + pct(m.mae)) : '—';
+      document.getElementById('lastSlot').textContent = d.last_trigger_slot || '—';
+
+      const legs = document.getElementById('legs');
+      if (open && open.legs && open.legs.length) {
+        legs.innerHTML = open.legs.map(l => `<tr>
+          <td>${esc(l.option_type)}</td><td>${esc(l.symbol)}</td><td>${esc(l.side.toUpperCase())} ${l.size}</td>
+          <td>${l.mark_price != null ? Number(l.mark_price).toFixed(2) : '—'}</td>
+        </tr>`).join('');
+      } else {
+        legs.innerHTML = '<tr><td colspan="4" class="muted">No open spread</td></tr>';
+      }
+
+      const rat = d.rationale || {};
+      const llm = !!rat.llm_used;
+      document.getElementById('llmUsed').textContent = llm ? ('YES · ' + (rat.llm_model || '')) : 'NO — rules fallback';
+      document.getElementById('llmUsed').className = llm ? 'ok' : 'warn';
+      document.getElementById('engine').textContent = rat.decision_engine || '—';
+      document.getElementById('perm').textContent = (rat.permission_from_brief || '—') + ' → ' + (rat.permission_used || '—');
+      document.getElementById('forced').textContent = rat.forced ? ('YES — ' + (rat.force_reasons || []).join(' | ')) : 'No';
+      document.getElementById('steps').innerHTML = (rat.summary_steps || []).map(s => `<li>${esc(s)}</li>`).join('') || '<li class="muted">No rationale stored yet</li>';
+      document.getElementById('popBody').innerHTML = (rat.candidate_evaluations || []).map(ev =>
+        `<tr><td>${esc(ev.strategy)}</td><td><strong>${pct(ev.win_probability)}</strong></td><td>${money(ev.expected_value)}</td><td>${Number(ev.score || 0).toFixed(1)}</td><td class="${ev.guardrail_passed ? 'ok' : 'bad'}">${ev.guardrail_passed ? 'PASS' : esc((ev.reject_reasons || []).join(', '))}</td></tr>`
+      ).join('') || '<tr><td colspan="5" class="muted">No strategy evaluations yet</td></tr>';
+      document.getElementById('gates').innerHTML = (rat.gates || []).map(g =>
+        `<tr><td>${esc(g.name)}</td><td class="${g.passed ? 'ok' : 'bad'}">${g.passed ? 'PASS' : 'FAIL'}</td><td>${esc(g.detail || '')}</td></tr>`
+      ).join('') || '<tr><td colspan="3" class="muted">—</td></tr>';
+      const sr = rat.strike_rules || {};
+      document.getElementById('strikeRules').textContent = sr.expiry ? `DTE ${sr.dte} · short δ ${sr.short_delta_target} · wing $${sr.wing_width_usd} · expiry ${sr.expiry}` : '';
+      document.getElementById('strikeBody').innerHTML = (rat.strikes || []).map(s =>
+        `<tr><td>${esc(s.role)}</td><td>${esc(s.symbol)}</td><td>${s.strike}</td><td>${s.delta != null ? Number(s.delta).toFixed(4) : '—'}</td></tr>`
+      ).join('') || '<tr><td colspan="4" class="muted">—</td></tr>';
+
+      // Trade Analytics Tab
+      const cfo = d.cfo || {};
+      document.getElementById('kpiTrades').textContent = cfo.total_trades || 0;
+      document.getElementById('kpiNet').textContent = money(cfo.net_pnl, 4);
+      document.getElementById('kpiNet').className = 'k-val ' + ((cfo.net_pnl || 0) >= 0 ? 'ok' : 'bad');
+      document.getElementById('kpiWinRate').textContent = pct(cfo.win_rate);
+      document.getElementById('kpiLossRate').textContent = pct(cfo.loss_rate);
+      document.getElementById('kpiGrossWin').textContent = money(cfo.gross_profit, 4);
+      document.getElementById('kpiGrossLoss').textContent = money(cfo.gross_loss, 4);
+      document.getElementById('kpiPF').textContent = Number(cfo.profit_factor || 0).toFixed(2);
+      document.getElementById('kpiDD').textContent = '-' + pct(cfo.max_drawdown_pct);
+      document.getElementById('kpiAvgWin').textContent = money(cfo.avg_win, 4);
+      document.getElementById('kpiAvgLoss').textContent = money(cfo.avg_loss, 4);
+      renderCumChart(cfo.cumulative_pnl || []);
+      renderStratChart(cfo.by_strategy || {});
+
+      document.getElementById('closedBody').innerHTML = (d.closed_trades || []).map(t => `<tr>
+        <td><code>${esc(t.id)}</code></td>
+        <td>${esc(t.strategy)}</td>
+        <td>${esc(t.expiry)}</td>
+        <td>${money(t.entry_credit, 4)}</td>
+        <td>${money(t.exit_debit, 4)}</td>
+        <td class="${(t.pnl || 0) >= 0 ? 'ok' : 'bad'}"><strong>${money(t.pnl, 4)}</strong></td>
+        <td>${Number(t.hold_hours || 0).toFixed(2)}h</td>
+        <td>${esc(t.exit_reason)}</td>
+        <td class="muted">${esc(t.lesson_repeat || '')}</td>
+      </tr>`).join('') || '<tr><td colspan="9" class="muted">No closed trades yet</td></tr>';
+
+      // Logs Tab
+      const mtms = (d.events || []).filter(e => e.kind === 'mtm').slice(0, 30);
+      document.getElementById('feed').innerHTML = mtms.map(e => {
+        const x = e.payload || {};
+        return `<div class="feed-row"><span class="ts">${esc(e.at)}</span>pnl ${money(x.pnl)} · captured ${pct(x.credit_captured_pct)} · ${esc(x.action)} · exit=${x.exit}</div>`;
+      }).join('') || '<div class="muted">No MTM heartbeats logged yet.</div>';
+    }
+
+    async function cmd(command) {
+      if (command === 'flatten' && !confirm('Flatten the live spread on Delta now?')) return;
+      const token = localStorage.getItem('DASHBOARD_TOKEN') || 'change-me';
+      const r = await fetch('/api/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Dashboard-Token': token },
+        body: JSON.stringify({ command })
+      });
+      document.getElementById('cmdOut').textContent = JSON.stringify(await r.json());
+    }
+
+    let selectedSession = null;
+    async function loadJournal(sessionId) {
+      if (sessionId) selectedSession = sessionId;
+      const url = selectedSession ? ('/api/journal?session_id=' + encodeURIComponent(selectedSession)) : '/api/journal';
+      const r = await fetch(url);
+      const d = await r.json();
+      selectedSession = d.selected_session || d.selected_day;
+      const sel = document.getElementById('daySelect');
+      const sessions = d.sessions || [];
+      sel.innerHTML = sessions.length
+        ? sessions.map(x => {
+            const lbl = (x.session_id.startsWith('chat-') || x.session_id.startsWith('ollama:')) ? x.label : x.session_id;
+            return `<option value="${esc(x.session_id)}" ${x.session_id === selectedSession ? 'selected' : ''}>${esc(lbl)} (${x.count})</option>`;
+          }).join('')
+        : `<option value="${esc(selectedSession)}">${esc(selectedSession)} (0)</option>`;
+
+      const box = document.getElementById('chatBox');
+      const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+      box.innerHTML = (d.entries || []).map(e => {
+        const diff = (e.meta && e.meta.diff) ? `<pre class="diff">${esc(e.meta.diff)}</pre>` : '';
+        const body = e.role === 'user' ? esc(e.content) : renderMd(e.content);
+        return `<div class="msg ${e.role === 'user' ? 'user' : 'assistant'}"><div class="meta">${esc(e.title || e.role)} · ${esc((e.created_at || '').slice(11,19))} UTC</div>${body}${diff}</div>`;
+      }).join('') || '<div class="muted" style="font-size:12px">No messages in this thread yet.</div>';
+      if (atBottom) box.scrollTop = box.scrollHeight;
+    }
+
+    async function newAgentChat() {
+      const token = localStorage.getItem('DASHBOARD_TOKEN') || 'change-me';
+      const r = await fetch('/api/journal/new', {
+        method: 'POST',
+        headers: { 'X-Dashboard-Token': token }
+      });
+      const res = await r.json();
+      if (res.session_id) {
+        selectedSession = res.session_id;
+        await loadJournal(selectedSession);
+        document.getElementById('agentInput').focus();
+      }
+    }
+
+    async function loadTraces() {
+      const r = await fetch('/api/llm-trace?limit=15');
+      const d = await r.json();
+      document.getElementById('traceFeed').innerHTML = (d.traces || []).map(t =>
+        `<div class="feed-row"><span class="ts">${esc(t.ts)}</span><strong>[${esc(t.role)} · ${esc(t.model)} · ${t.latency_ms}ms]</strong><br>${esc((t.raw_response || t.error || '').slice(0, 420))}</div>`
+      ).join('') || '<div class="muted">No LLM traces recorded yet.</div>';
+    }
+
+    function quickPrompt(txt) {
+      document.getElementById('agentInput').value = txt;
+      sendAgentPrompt();
+    }
+
+    async function sendAgentPrompt() {
+      const inp = document.getElementById('agentInput');
+      const prompt = inp.value.trim();
+      if (!prompt) return;
+      const btn = document.getElementById('sendBtn');
+      const st = document.getElementById('agentStatus');
+      btn.disabled = true;
+      st.textContent = 'Ollama thinking / verifying...';
+      try {
+        const token = localStorage.getItem('DASHBOARD_TOKEN') || 'change-me';
+        const r = await fetch('/api/agent/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Dashboard-Token': token },
+          body: JSON.stringify({ prompt, session_id: selectedSession || '' })
+        });
+        const res = await r.json();
+        inp.value = '';
+        st.textContent = (res.action_result && res.action_result.restart_recommended)
+          ? 'Code verified & pytest passed! Click 🔄 above to restart factory.'
+          : ('Done (' + (res.mode || 'ok') + ')');
+        await loadJournal(selectedSession);
+        await loadTraces();
+        await refresh();
+      } catch (e) {
+        st.textContent = 'Error: ' + e;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function restartFactory() {
+      const token = localStorage.getItem('DASHBOARD_TOKEN') || 'change-me';
+      const r = await fetch('/api/agent/restart-factory', {
+        method: 'POST',
+        headers: { 'X-Dashboard-Token': token }
+      });
+      document.getElementById('agentStatus').textContent = 'Factory restart triggered: ' + JSON.stringify(await r.json());
+    }
+
+    refresh();
+    loadJournal();
+    loadTraces();
+    setInterval(refresh, 2000);
+    setInterval(() => loadJournal(selectedSession), 5000);
+    setInterval(loadTraces, 5000);
+  </script>
+</body>
+</html>

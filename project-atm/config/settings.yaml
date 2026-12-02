@@ -1,0 +1,39 @@
+universe:
+  - BTC
+live_day_target: 100
+target_dte: 14
+dte_window: [10, 16]
+min_dte_new_credit: 7
+wing_width_usd: 2000
+short_delta_target: 0.25
+tp_capture: 0.55
+tp_early_capture: 0.35
+mfe_protect_giveback: 0.15
+stop_fraction_of_max_loss: 0.60
+risk_pct_equity: 0.15
+max_lots: 1
+max_bid_ask: 0.15
+min_credit: 0.05
+contract_value: 0.001
+daily_loss_budget_pct: 0.25
+kill_switch_drawdown_pct: 0.50
+rearm_cooldown_minutes: 30
+management_interval_seconds: 300
+mtm_interval_seconds: 5
+telegram_monitor_interval_seconds: 900
+confirm_before_entry: false
+structure_interval_seconds: 14400
+entry_on_1h_close: true
+forced_close_dte: 2
+scan_interval_seconds: 60
+ollama_model: qwen2.5-coder:14b
+ollama_chat_model: qwen2.5-coder:14b
+ollama_num_ctx: 8192
+ollama_num_predict: 900
+rules_only_fallback: true
+monthly_growth_benchmark_pct: 0.045
+trigger_times_ist: ["09:30", "13:50", "19:35"]
+trigger_window_minutes: 15
+min_win_probability: 0.65
+us_cash_open_block_utc: ["13:30", "14:00"]
+funding_block_minutes: 30

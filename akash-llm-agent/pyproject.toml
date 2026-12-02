@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "akash-llm-agent"
+version = "0.1.0"
+description = "Standalone local Ollama personal AI assistant, memory, daily journal, and test-gated coding agent."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+  "httpx>=0.27.0",
+  "pydantic>=2.7.0",
+  "pydantic-settings>=2.2.0",
+  "fastapi>=0.110.0",
+  "uvicorn>=0.29.0",
+  "loguru>=0.7.0",
+  "pyyaml>=6.0.1",
+]
+
+[tool.setuptools.packages.find]
+include = ["akash_llm*"]
+
+[tool.setuptools.package-data]
+akash_llm = ["prompts/*.txt"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
