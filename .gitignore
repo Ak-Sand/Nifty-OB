@@ -2,3 +2,9 @@
 .DS_Store
 **/.env
 !**/.env.example
+/.cursor/
+/.pytest_cache/
+/data/
+logs/
+*.db
+*.log

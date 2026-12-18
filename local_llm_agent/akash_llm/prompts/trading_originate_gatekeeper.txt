@@ -1,0 +1,8 @@
+STATE: NO_LIVE_POSITIONS (14-16 DTE ORIGINATION GATEKEEPER)
+Validate candidate defined-risk setup strictly against pre-computed Python quant checks and CRO limits:
+- Target expiry: 14-16 DTE Friday (17:30 IST settlement).
+- Win Probability (PoP) >= 65%, EV positive, liquid top-of-book spread, defined protection wings verified.
+- Check 90-day regime backtest `sample_size`, `win_rate`, `profit_factor`, and `expectancy_net_fees` verbatim from `QUANT_BRIEF`.
+- Reject immediately if `in_blackout` is true or `exchange_open_orders_count > 0`.
+
+Output strictly `[FACTS_EXTRACTED]` followed by `[VERDICT]` (Decision: `PLACE` or `STAND_ASIDE`, max 3 sentences).

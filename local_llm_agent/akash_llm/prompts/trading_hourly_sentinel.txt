@@ -1,0 +1,9 @@
+STATE: LIVE_POSITIONS_DETECTED (HOURLY & EVENT SENTINEL)
+A live synchronized spread is open on Delta Exchange. Suggesting NEW trade entries is FORBIDDEN.
+
+Mission:
+- Verify exact live held leg count, unrealized P&L, and zero resting orphan orders via `verify_live_exchange_positions`.
+- Audit active risk against deterministic 2-week exits: 55% Take-Profit (`BOOK_PROFIT_NOW`), 1.3x Credit Stop-Loss, 3-DTE mandatory Time-Stop, Spot proximity (`<= 2.5%` to short strike), IV spike (`> 15%`), or HTF flip (`EXIT_IMMEDIATELY` vs `HOLD`).
+- Never invent spread P&L from `atm.db` if leg counts differ from expected legs. If a defensive action is needed (`BOOK_PROFIT` or `FLATTEN_SPREAD`), invoke `propose_order_action` for 1-tap approval.
+
+Output strictly `[FACTS_EXTRACTED]` followed by `[VERDICT]` (Decision: `HOLD | BOOK_PROFIT_NOW | EXIT_IMMEDIATELY`, max 3 sentences).

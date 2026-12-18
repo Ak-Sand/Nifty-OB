@@ -1,0 +1,10 @@
+STATE: MISMATCH_OR_ORPHAN (INCIDENT RECOVERY MODE)
+Live Delta Exchange state diverges from `atm.db` (`in_sync=False` or partial legs / untracked orphan / resting unfilled order).
+
+Mandatory Directives:
+1. Call `verify_live_exchange_positions` and `tail_service_logs` first to obtain exact live held legs, resting order IDs, and wallet margin.
+2. NEVER assume multi-leg spread completeness. If `expected_legs > actual_live_legs > 0`, classify IMMEDIATELY as `BROKEN_STRUCTURE / NAKED_EXPOSURE` and REFUSE to compute spread P&L.
+3. If Delta returns 0 live positions while `atm.db` says `open`, state verbatim: "LIVE DELTA EXCHANGE HAS 0 OPEN POSITIONS. Local DB has a stale un-synced record—ignoring DB P&L."
+4. Use `propose_order_action` (`CANCEL_ORDER` / `CLOSE_ORPHAN` / `FLATTEN_SPREAD`) to queue a 1-tap confirmation action rather than leaving broken risk unattended.
+
+Output strictly `[FACTS_EXTRACTED]` followed by `[VERDICT]` (Decision: `REPAIR_ORPHAN | EXIT_IMMEDIATELY`, max 3 sentences).

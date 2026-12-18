@@ -35,7 +35,7 @@ jobs:
             echo "tag=manual-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Pack nifty_3layer_system (no secrets / runtime DB)
+      - name: Pack nifty_automation (no secrets / runtime DB)
         run: |
           mkdir -p dist
           rsync -a \
@@ -52,14 +52,14 @@ jobs:
             --exclude 'data/trading_mode.json' \
             --exclude '*.log' \
             --exclude '.pytest_cache' \
-            nifty_3layer_system/ dist/nifty_3layer_system/
+            nifty_automation/ dist/nifty_automation/
           # Keep template only
-          test -f dist/nifty_3layer_system/.env.example
-          test ! -f dist/nifty_3layer_system/.env
+          test -f dist/nifty_automation/.env.example
+          test ! -f dist/nifty_automation/.env
           cd dist
-          zip -r "../nifty_3layer_system-${{ steps.meta.outputs.tag }}.zip" nifty_3layer_system
+          zip -r "../nifty_automation-${{ steps.meta.outputs.tag }}.zip" nifty_automation
           cd ..
-          ls -lh "nifty_3layer_system-${{ steps.meta.outputs.tag }}.zip"
+          ls -lh "nifty_automation-${{ steps.meta.outputs.tag }}.zip"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -67,7 +67,7 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
-          files: nifty_3layer_system-${{ steps.meta.outputs.tag }}.zip
+          files: nifty_automation-${{ steps.meta.outputs.tag }}.zip
           body: |
             ## Manual deploy (trading Mac / Windows)
 
